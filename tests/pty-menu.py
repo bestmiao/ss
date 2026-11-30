@@ -7,7 +7,7 @@ Usage: pty-menu.py <mode> <outfile>
         google          -> no ACTION, needs a node: feed 6 (toggle google) then 7 (exit)
         google-nonode   -> no ACTION, no node: feed 6 (toggle flag only) then 7 (exit)
         traffic-settings-> no ACTION, needs a node: feed 5, then 6 values, then 7 (exit)
-        edit            -> ACTION=edit, feed 8443 (new port) then Enter (keep user) then Enter (keep pass)
+        edit            -> ACTION=edit, feed 8443 (new port) then Enter (keep pass)
         delete          -> ACTION=delete, feed Enter (default N = cancel, keeps node)
 """
 import os
@@ -59,7 +59,7 @@ FEEDS = {
     "google-nonode": [b"6\n", b"8\n"],
     "traffic-settings": [b"5\n", b"max\n", b"quarterly\n", b"15\n", b"throttle\n", b"180G\n", b"250K\n", b"8\n"],
     "update": [b"7\n", b"8\n"],
-    "edit": [b"8443\n", b"\n", b"\n"],
+    "edit": [b"8443\n", b"\n"],
     "delete": [b"\n"],
 }
 

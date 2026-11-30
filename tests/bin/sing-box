@@ -20,8 +20,8 @@ case "$1" in
     done
     if [ -n "$cfg" ]; then
       jq -e . "$cfg" >/dev/null 2>&1 || exit 1
-      jq -e '.inbounds[0].type == "socks"' "$cfg" >/dev/null 2>&1 || exit 1
-      jq -e '.inbounds[0].users[0].username != null and .inbounds[0].users[0].password != null' "$cfg" >/dev/null 2>&1 || exit 1
+      jq -e '.inbounds[0].type == "shadowsocks"' "$cfg" >/dev/null 2>&1 || exit 1
+      jq -e '.inbounds[0].method == "aes-128-gcm" and .inbounds[0].password != null' "$cfg" >/dev/null 2>&1 || exit 1
       for p in $(jq -r '.route.rule_set[]? | select(.type=="local") | .path' "$cfg" 2>/dev/null); do
         [ -f "$p" ] || exit 1
       done

@@ -27,7 +27,7 @@ WATCH=/usr/local/bin/traffic-watch
 CONF=/usr/local/etc/sing-box/traffic.conf
 STATE=/usr/local/etc/sing-box/traffic.json
 SCONF=/usr/local/etc/sing-box/config.json
-INFO=/root/socks5-info.txt
+INFO=/root/ss-info.txt
 GEOSITE=/usr/local/share/sing-box/geosite-google.srs
 GEOIP=/usr/local/share/sing-box/geoip-google.srs
 
@@ -53,7 +53,9 @@ check_nofile() {
 }
 no_comments() { [ -z "$(grep '^#' "$SCRIPT" | grep -v '^#!')" ]; }
 no_relay() { ! grep -qi "中转\|RELAY\|relay" "$SCRIPT"; }
-no_vless_ss() { ! grep -qi "vless\|vmess\|trojan\|shadowsocks\|ss2022\|xhttp\|reality" "$SCRIPT"; }
+no_other_protocols() { ! grep -qi "vless\|vmess\|trojan\|ss2022\|xhttp\|reality" "$SCRIPT"; }
+no_socks5() { [ -z "$(grep -i 'socks5' "$SCRIPT")" ]; }
+no_socks_type() { [ -z "$(grep '"socks"' "$SCRIPT")" ]; }
 no_preset() { ! grep -qi "preset\|套餐\|GCP\|CDT" "$SCRIPT"; }
 no_xray_outside_cleanup() {
   [ -z "$(awk '/^cleanup_xray\(\) \{/{f=1} f&&/^\}/{f=0;next} !f' "$SCRIPT" | grep -i xray | grep -v cleanup_xray)" ]
@@ -63,7 +65,7 @@ no_vx_refs() {
   n="$(grep -c "vx" "$SCRIPT" || true)"
   [ "$n" = "1" ] && grep -q "rm -f /usr/local/bin/vx" "$SCRIPT"
 }
-s5_name_ok() { grep -q "Socks5 服务端管理" "$SCRIPT" && grep -q "bestmiao/s5/main/install.sh" "$SCRIPT"; }
+s5_name_ok() { grep -q "Shadowsocks 服务端管理" "$SCRIPT" && grep -q "bestmiao/s5/main/install.sh" "$SCRIPT"; }
 
 setup_run() {
   rm -rf "$T/run" "$T/home/.acme.sh"
@@ -81,7 +83,7 @@ setup_run() {
 
 clean_sys() {
   rm -rf /usr/local/etc/sing-box /usr/local/share/sing-box /usr/local/etc/xray /usr/local/share/xray
-  rm -f /root/socks5-info.txt /root/install-info.txt /root/split-a.json /root/split-b.json
+  rm -f /root/ss-info.txt /root/ss-info.txt /root/install-info.txt /root/split-a.json /root/split-b.json
   rm -f /usr/local/bin/traffic-watch /usr/local/bin/sing-box /usr/local/bin/xray
   rm -f /usr/local/bin/s5 /usr/local/bin/s5-install.sh /usr/local/bin/vx /usr/local/bin/vx-install.sh
   rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/xray.service /etc/systemd/system/xray@.service
@@ -105,13 +107,13 @@ EOF
 
 write_sconf() {
   mkdir -p "$(dirname "$SCONF")"
-  local port="$1" user="$2" pass="$3" gw="${4:-0}"
+  local port="$1" pass="$2" gw="${3:-0}"
   if [ "$gw" = "1" ]; then
-    jq -n --argjson port "$port" --arg user "$user" --arg pass "$pass" --arg geosite "$GEOSITE" --arg geoip "$GEOIP" \
-      '{log:{level:"warn"},inbounds:[{type:"socks",listen:"0.0.0.0",listen_port:$port,users:[{username:$user,password:$pass}]}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}],route:{rule_set:[{tag:"geosite-google",type:"local",format:"binary",path:$geosite},{tag:"geoip-google",type:"local",format:"binary",path:$geoip}],rules:[{rule_set:"geosite-google",outbound:"direct"},{rule_set:"geoip-google",outbound:"direct"},{outbound:"blocked"}]}}' > "$SCONF"
+    jq -n --argjson port "$port" --arg pass "$pass" --arg geosite "$GEOSITE" --arg geoip "$GEOIP" \
+      '{log:{level:"warn"},inbounds:[{type:"shadowsocks",listen:"0.0.0.0",listen_port:$port,method:"aes-128-gcm",password:$pass}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}],route:{rule_set:[{tag:"geosite-google",type:"local",format:"binary",path:$geosite},{tag:"geoip-google",type:"local",format:"binary",path:$geoip}],rules:[{rule_set:"geosite-google",outbound:"direct"},{rule_set:"geoip-google",outbound:"direct"},{outbound:"blocked"}]}}' > "$SCONF"
   else
-    jq -n --argjson port "$port" --arg user "$user" --arg pass "$pass" \
-      '{log:{level:"warn"},inbounds:[{type:"socks",listen:"0.0.0.0",listen_port:$port,users:[{username:$user,password:$pass}]}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}]}' > "$SCONF"
+    jq -n --argjson port "$port" --arg pass "$pass" \
+      '{log:{level:"warn"},inbounds:[{type:"shadowsocks",listen:"0.0.0.0",listen_port:$port,method:"aes-128-gcm",password:$pass}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}]}' > "$SCONF"
   fi
 }
 
@@ -120,44 +122,55 @@ state_get() { jq -r "$1 // empty" "$STATE" 2>/dev/null || true; }
 geosite_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x01FAKE-GEOSITE-GOOGLE' > "$GEOSITE"; }
 geoip_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x02FAKE-GEOIP-GOOGLE' > "$GEOIP"; }
 add_node() {
-  env ACTION=add SOCKS5_PORT="${1:-1080}" SOCKS5_USER="${2:-testuser}" SOCKS5_PASS="${3:-testpass123}" \
+  env ACTION=add SS_PORT="${1:-8388}" SS_PASS="${2:-testpass123}" \
     PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
     bash "$SCRIPT" < /dev/null > "$T/run/add.out" 2>&1
+}
+# ss_link_ok <info-file> <expected-password> <expected-host:port>
+# verifies the ss:// link userinfo base64url-decodes to aes-128-gcm:<password>
+ss_link_ok() {
+  local link ui dec
+  link="$(grep '^ss://' "$1" | head -n 1)"
+  [ -n "$link" ] || return 1
+  ui="${link#ss://}"; ui="${ui%%@*}"
+  dec="$(python3 -c "import base64,sys; s=sys.argv[1]; s+='='*(-len(s)%4); print(base64.urlsafe_b64decode(s).decode())" "$ui" 2>/dev/null)" || return 1
+  [ "$dec" = "aes-128-gcm:$2" ] || return 1
+  case "$link" in "ss://$ui@$3") return 0 ;; *) return 1 ;; esac
 }
 
 echo "=== T0: script hygiene ==="
 check "T0a no descriptive comments" no_comments
 check "T0b no relay references" no_relay
 check "T0c README exists + s5 one-click" grep -q "bestmiao/s5/main/install.sh" /home/hatch/workspace/vx/README.md
-check "T0d no vless/ss/xhttp/reality" no_vless_ss
+check "T0d no vless/trojan/ss2022/xhttp/reality" no_other_protocols
 check "T0e no preset/gcp/cdt" no_preset
 check "T0f no xray outside cleanup_xray" no_xray_outside_cleanup
 check "T0g no vx refs except old-shortcut rm" no_vx_refs
-check "T0h Socks5 name + s5 repo" s5_name_ok
+check "T0h SS name + s5 repo" s5_name_ok
 
 echo "=== T1: basic add (explicit creds) ==="
 setup_run; clean_sys
 mkdir -p /usr/local/etc/xray /usr/local/share/xray
 touch /usr/local/bin/xray /usr/local/etc/xray/config.json /etc/systemd/system/xray.service
 touch /usr/local/bin/vx /usr/local/bin/vx-install.sh
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 check_eq "T1a add exit 0" "$?" "0"
 check "T1b config valid json" jq -e . "$SCONF"
-check_eq "T1c config type socks" "$(jq -r '.inbounds[0].type' "$SCONF")" "socks"
-check_eq "T1d config port 1080" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "1080"
-check_eq "T1e config user" "$(jq -r '.inbounds[0].users[0].username' "$SCONF")" "testuser"
-check_eq "T1f config pass" "$(jq -r '.inbounds[0].users[0].password' "$SCONF")" "testpass123"
+check_eq "T1c config type shadowsocks" "$(jq -r '.inbounds[0].type' "$SCONF")" "shadowsocks"
+check_eq "T1d config port 8388" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8388"
+check_eq "T1e config method aes-128-gcm" "$(jq -r '.inbounds[0].method' "$SCONF")" "aes-128-gcm"
+check_eq "T1f config pass" "$(jq -r '.inbounds[0].password' "$SCONF")" "testpass123"
 if jq -e '.route' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T1g no route when whitelist off"; else PASS=$((PASS+1)); echo "PASS: T1g no route when whitelist off"; fi
 check "T1h info exists" test -f "$INFO"
-check_out "T1i info proto socks5" "$INFO" "协议：socks5"
+check_out "T1i info proto ss" "$INFO" "协议：ss"
 check_out "T1j info addr" "$INFO" "地址：198.51.100.20"
-check_out "T1k info port" "$INFO" "端口：1080"
-check_out "T1l info user" "$INFO" "用户名：testuser"
+check_out "T1k info port" "$INFO" "端口：8388"
+check_out "T1l info method" "$INFO" "加密：aes-128-gcm"
 check_out "T1m info pass" "$INFO" "密码：testpass123"
 check_out "T1n info google off" "$INFO" "谷歌服务：关"
-check_out "T1o info link" "$INFO" "socks5://testuser:testpass123@198.51.100.20:1080"
+check "T1o info link decodes" ss_link_ok "$INFO" "testpass123" "198.51.100.20:8388"
 check "T1p traffic.conf exists" test -f "$CONF"
-check_eq "T1q conf TQ_PORT 1080" "$(grep '^TQ_PORT=' "$CONF" | cut -d= -f2)" "1080"
+check_eq "T1q conf TQ_PORT 8388" "$(grep '^TQ_PORT=' "$CONF" | cut -d= -f2)" "8388"
 check_eq "T1r conf TQ_QUOTA 0" "$(grep '^TQ_QUOTA=' "$CONF" | cut -d= -f2)" "0"
 check_eq "T1s conf TQ_MODE total" "$(grep '^TQ_MODE=' "$CONF" | cut -d= -f2)" "total"
 check_eq "T1t conf TQ_PERIOD monthly" "$(grep '^TQ_PERIOD=' "$CONF" | cut -d= -f2)" "monthly"
@@ -170,8 +183,8 @@ check_out "T1z s5 shortcut has s5 url" "$S5_BIN" "bestmiao/s5/main/install.sh"
 check_nofile "T1aa old vx shortcut removed" /usr/local/bin/vx
 check_nofile "T1ab old vx-install removed" /usr/local/bin/vx-install.sh
 check "T1ac sing-box service exists" test -f /etc/systemd/system/sing-box.service
-check_out "T1ad ufw allow 1080/tcp" "$T/run/ufw.log" "allow 1080/tcp"
-check_out "T1ae ufw allow 1080/udp" "$T/run/ufw.log" "allow 1080/udp"
+check_out "T1ad ufw allow 8388/tcp" "$T/run/ufw.log" "allow 8388/tcp"
+check_out "T1ae ufw allow 8388/udp" "$T/run/ufw.log" "allow 8388/udp"
 check_nofile "T1af xray binary cleaned" /usr/local/bin/xray
 check_nofile "T1ag xray config cleaned" /usr/local/etc/xray/config.json
 check_nofile "T1ah xray service cleaned" /etc/systemd/system/xray.service
@@ -183,89 +196,94 @@ setup_run; clean_sys
 env ACTION=add PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add2.out" 2>&1
 check_eq "T2a add exit 0" "$?" "0"
-check_eq "T2b config port default 1080" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "1080"
-_u="$(jq -r '.inbounds[0].users[0].username' "$SCONF")"
-_p="$(jq -r '.inbounds[0].users[0].password' "$SCONF")"
-if [[ "$_u" =~ ^[0-9a-f]{8}$ ]]; then PASS=$((PASS+1)); echo "PASS: T2c random user 8 hex"; else FAIL=$((FAIL+1)); echo "FAIL: T2c random user 8 hex (got=$_u)"; fi
+check_eq "T2b config port default 8388" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8388"
+if jq -e '.inbounds[0].users' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T2c no users field"; else PASS=$((PASS+1)); echo "PASS: T2c no users field"; fi
+_p="$(jq -r '.inbounds[0].password' "$SCONF")"
 if [[ "$_p" =~ ^[0-9a-f]{16}$ ]]; then PASS=$((PASS+1)); echo "PASS: T2d random pass 16 hex"; else FAIL=$((FAIL+1)); echo "FAIL: T2d random pass 16 hex (got=$_p)"; fi
-if grep -qE "socks5://[0-9a-f]{8}:[0-9a-f]{16}@198.51.100.20:1080" "$INFO"; then PASS=$((PASS+1)); echo "PASS: T2e link format random creds"; else FAIL=$((FAIL+1)); echo "FAIL: T2e link format random creds"; fi
+check "T2e link decodes random pass" ss_link_ok "$INFO" "$_p" "198.51.100.20:8388"
 
 echo "=== T3: CLI flags ==="
 setup_run; clean_sys
 env ACTION=add PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
-  bash "$SCRIPT" --socks5-port 2080 --socks5-user alice --socks5-pass secret1 \
+  bash "$SCRIPT" --ss-port 2080 --ss-pass secret1 \
   < /dev/null > "$T/run/add3.out" 2>&1
 check_eq "T3a flags exit 0" "$?" "0"
 check_eq "T3b flags port 2080" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "2080"
-check_eq "T3c flags user alice" "$(jq -r '.inbounds[0].users[0].username' "$SCONF")" "alice"
-check_eq "T3d flags pass secret1" "$(jq -r '.inbounds[0].users[0].password' "$SCONF")" "secret1"
-check_out "T3e flags link" "$INFO" "socks5://alice:secret1@198.51.100.20:2080"
+check_eq "T3c flags method" "$(jq -r '.inbounds[0].method' "$SCONF")" "aes-128-gcm"
+check_eq "T3d flags pass secret1" "$(jq -r '.inbounds[0].password' "$SCONF")" "secret1"
+check "T3e flags link" ss_link_ok "$INFO" "secret1" "198.51.100.20:2080"
 setup_run; clean_sys
 env ACTION=add PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
-  bash "$SCRIPT" --socks5-port=2081 --socks5-user=bob --socks5-pass=pw123456 \
+  bash "$SCRIPT" --ss-port=2081 --ss-pass=pw123456 \
   < /dev/null > "$T/run/add3b.out" 2>&1
 check_eq "T3f equals-form exit 0" "$?" "0"
 check_eq "T3g equals-form port 2081" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "2081"
-check_eq "T3h equals-form user bob" "$(jq -r '.inbounds[0].users[0].username' "$SCONF")" "bob"
+check_eq "T3h equals-form pass pw123456" "$(jq -r '.inbounds[0].password' "$SCONF")" "pw123456"
 
-echo "=== T4: --no-socks5 ==="
+echo "=== T4: --no-ss ==="
 setup_run; clean_sys
 env ACTION=add PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
-  bash "$SCRIPT" --no-socks5 < /dev/null > "$T/run/add4.out" 2>&1
-if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T4a --no-socks5 must fail"; else PASS=$((PASS+1)); echo "PASS: T4a --no-socks5 must fail"; fi
-check_nofile "T4b --no-socks5 no config" "$SCONF"
+  bash "$SCRIPT" --no-ss < /dev/null > "$T/run/add4.out" 2>&1
+if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T4a --no-ss must fail"; else PASS=$((PASS+1)); echo "PASS: T4a --no-ss must fail"; fi
+check_nofile "T4b --no-ss no config" "$SCONF"
 
 echo "=== T5: invalid inputs ==="
 setup_run; clean_sys
-env ACTION=add SOCKS5_USER="a:b" PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+env ACTION=add SS_PASS="a:b" PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add5a.out" 2>&1
-if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5a user with colon must fail"; else PASS=$((PASS+1)); echo "PASS: T5a user with colon must fail"; fi
-env ACTION=add SOCKS5_PASS="a@b" PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+check_eq "T5a pass with colon ok" "$?" "0"
+check_eq "T5a2 pass stored a:b" "$(jq -r '.inbounds[0].password' "$SCONF")" "a:b"
+check "T5a3 link decodes a:b" ss_link_ok "$INFO" "a:b" "198.51.100.20:8388"
+env ACTION=add SS_PASS="a@b" PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add5b.out" 2>&1
-if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5b pass with @ must fail"; else PASS=$((PASS+1)); echo "PASS: T5b pass with @ must fail"; fi
-env ACTION=add SOCKS5_PORT=0 PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+check_eq "T5b pass with @ ok" "$?" "0"
+check_eq "T5b2 pass stored a@b" "$(jq -r '.inbounds[0].password' "$SCONF")" "a@b"
+env ACTION=add SS_PORT=0 PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add5c.out" 2>&1
 if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5c port 0 must fail"; else PASS=$((PASS+1)); echo "PASS: T5c port 0 must fail"; fi
-env ACTION=add SOCKS5_PORT=70000 PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+env ACTION=add SS_PORT=70000 PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add5d.out" 2>&1
 if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5d port 70000 must fail"; else PASS=$((PASS+1)); echo "PASS: T5d port 70000 must fail"; fi
-env ACTION=add SOCKS5_PORT=abc PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+env ACTION=add SS_PORT=abc PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add5e.out" 2>&1
 if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5e port abc must fail"; else PASS=$((PASS+1)); echo "PASS: T5e port abc must fail"; fi
+env ACTION=add SS_PASS="a b" PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add5f.out" 2>&1
+if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T5f pass with space must fail"; else PASS=$((PASS+1)); echo "PASS: T5f pass with space must fail"; fi
 
 echo "=== T6: view ==="
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 env ACTION=view bash "$SCRIPT" < /dev/null > "$T/run/view6.out" 2>&1
 check_eq "T6a view exit 0" "$?" "0"
-check_out "T6b view proto" "$T/run/view6.out" "协议：socks5"
-check_out "T6c view port" "$T/run/view6.out" "端口：1080"
+check_out "T6b view proto" "$T/run/view6.out" "协议：ss"
+check_out "T6c view port" "$T/run/view6.out" "端口：8388"
 check_out "T6d view google off" "$T/run/view6.out" "谷歌服务：关"
-check_out "T6e view link" "$T/run/view6.out" "socks5://testuser:testpass123@198.51.100.20:1080"
+check "T6e view link decodes" ss_link_ok "$T/run/view6.out" "testpass123" "198.51.100.20:8388"
 
 echo "=== T7: edit ==="
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 : > "$T/run/ufw.log"
-printf '8443\n\n\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7a.out" 2>&1
+printf '8443\n\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7a.out" 2>&1
 check_eq "T7a1 edit port exit 0" "$?" "0"
 check_eq "T7a2 config port 8443" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8443"
 check_eq "T7a3 conf TQ_PORT 8443" "$(grep '^TQ_PORT=' "$CONF" | cut -d= -f2)" "8443"
 check_out "T7a4 info port 8443" "$INFO" "端口：8443"
-check_out "T7a5 ufw delete old 1080/tcp" "$T/run/ufw.log" "delete allow 1080/tcp"
+check_out "T7a5 ufw delete old 8388/tcp" "$T/run/ufw.log" "delete allow 8388/tcp"
 check_out "T7a6 ufw allow 8443/tcp" "$T/run/ufw.log" "allow 8443/tcp"
-check_eq "T7a7 user kept" "$(jq -r '.inbounds[0].users[0].username' "$SCONF")" "testuser"
-printf '\nnewuser\nnewpass123\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7b.out" 2>&1
+check_eq "T7a7 pass kept" "$(jq -r '.inbounds[0].password' "$SCONF")" "testpass123"
+check_eq "T7a8 method kept aes-128-gcm" "$(jq -r '.inbounds[0].method' "$SCONF")" "aes-128-gcm"
+printf '\nnewpass123\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7b.out" 2>&1
 check_eq "T7b1 edit creds exit 0" "$?" "0"
-check_eq "T7b2 config user newuser" "$(jq -r '.inbounds[0].users[0].username' "$SCONF")" "newuser"
-check_eq "T7b3 config pass newpass123" "$(jq -r '.inbounds[0].users[0].password' "$SCONF")" "newpass123"
-check_out "T7b4 info user newuser" "$INFO" "用户名：newuser"
-check_out "T7b5 info link new creds" "$INFO" "socks5://newuser:newpass123@198.51.100.20:8443"
+check_eq "T7b3 config pass newpass123" "$(jq -r '.inbounds[0].password' "$SCONF")" "newpass123"
+check_out "T7b4 info pass newpass123" "$INFO" "密码：newpass123"
+check "T7b5 info link new pass" ss_link_ok "$INFO" "newpass123" "198.51.100.20:8443"
 setup_run; clean_sys
 geosite_on
 geoip_on
-write_sconf 1080 testuser testpass123 1
-write_conf total monthly 1 block 0 128000 1080 1
+write_sconf 8388 testpass123 1
+write_conf total monthly 1 block 0 128000 8388 1
 printf '8444\n\n\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7c.out" 2>&1
 check_eq "T7c1 edit with whitelist exit 0" "$?" "0"
 check_eq "T7c2 edit keeps route" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
@@ -277,7 +295,7 @@ check_eq "T7c4 edit port 8444" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8
 echo "=== T8: delete ==="
 setup_run; clean_sys
 geosite_on
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog8.out" 2>&1
 check_eq "T8a0 whitelist on before delete" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
 : > "$T/run/ufw.log"
@@ -289,17 +307,17 @@ check_nofile "T8d info gone" "$INFO"
 check_nofile "T8e geosite gone" "$GEOSITE"
 check_nofile "T8e2 geoip gone" "$GEOIP"
 check_nofile "T8f sing-box service gone" /etc/systemd/system/sing-box.service
-check_out "T8g ufw delete 1080/tcp" "$T/run/ufw.log" "delete allow 1080/tcp"
+check_out "T8g ufw delete 8388/tcp" "$T/run/ufw.log" "delete allow 8388/tcp"
 check_eq "T8h sing-box stopped" "$(cat "$T/run/sing-box.active")" "0"
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 printf '\n' | env ACTION=delete bash "$SCRIPT" > "$T/run/del8b.out" 2>&1
 check_eq "T8i cancel exit 0" "$?" "0"
 check "T8j cancel keeps config" test -f "$SCONF"
 
 echo "=== T9: traffic-settings ==="
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 printf 'max\nquarterly\n15\nthrottle\n180G\n250K\n' | env ACTION=traffic-settings bash "$SCRIPT" > "$T/run/tq9.out" 2>&1
 check_eq "T9a1 traffic-settings exit 0" "$?" "0"
 check_eq "T9a2 mode max" "$(grep '^TQ_MODE=' "$CONF" | cut -d= -f2)" "max"
@@ -310,7 +328,7 @@ check_eq "T9a6 quota 180G" "$(grep '^TQ_QUOTA=' "$CONF" | cut -d= -f2)" "1932735
 check_eq "T9a7 rate 250K" "$(grep '^TQ_RATE=' "$CONF" | cut -d= -f2)" "256000"
 check_eq "T9a8 google flag kept 0" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "0"
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 printf '\n\n\n\n\n\n' | env ACTION=traffic-settings bash "$SCRIPT" > "$T/run/tq9b.out" 2>&1
 check_eq "T9b1 keep-all exit 0" "$?" "0"
 check_eq "T9b2 mode kept total" "$(grep '^TQ_MODE=' "$CONF" | cut -d= -f2)" "total"
@@ -319,7 +337,7 @@ check_eq "T9b4 quota kept 0" "$(grep '^TQ_QUOTA=' "$CONF" | cut -d= -f2)" "0"
 
 echo "=== T10: watcher enforcement ==="
 setup_run
-write_conf total monthly 1 block 1000000 128000 1080
+write_conf total monthly 1 block 1000000 128000 8388
 rm -f "$STATE"
 watch run
 check_eq "T10a1 baseline in 0" "$(state_get '.in')" "0"
@@ -329,25 +347,25 @@ check_eq "T10a2 counted in 600000" "$(state_get '.in')" "600000"
 check_eq "T10a3 counted out 600000" "$(state_get '.out')" "600000"
 check_eq "T10a4 over quota enforced block" "$(state_get '.enforced')" "block"
 check_eq "T10a5 sing-box stopped" "$(cat "$T/run/sing-box.active")" "0"
-write_conf total monthly 1 block 0 128000 1080
+write_conf total monthly 1 block 0 128000 8388
 watch run
 check_eq "T10a6 quota 0 recovers sing-box" "$(cat "$T/run/sing-box.active")" "1"
 check_eq "T10a7 enforced cleared" "$(state_get '.enforced')" ""
 check_eq "T10a8 counters kept in" "$(state_get '.in')" "600000"
 setup_run
-write_conf total monthly 1 throttle 1000000 125000 1080
+write_conf total monthly 1 throttle 1000000 125000 8388
 rm -f "$STATE"
 watch run
 nic_set 600000 600000
 watch run
 check_eq "T10b1 throttle enforced" "$(state_get '.enforced')" "throttle"
 check_eq "T10b2 tc root present" "$(cat "$T/run/tc.root")" "1"
-write_conf total monthly 1 throttle 0 125000 1080
+write_conf total monthly 1 throttle 0 125000 8388
 watch run
 check_eq "T10b3 throttle cleared" "$(state_get '.enforced')" ""
 check_eq "T10b4 tc root cleared" "$(cat "$T/run/tc.root")" "0"
 setup_run
-write_conf max monthly 1 block 1500000 128000 1080
+write_conf max monthly 1 block 1500000 128000 8388
 rm -f "$STATE"
 watch run
 nic_set 1400000 100000
@@ -361,20 +379,20 @@ nic_set 1600000 200000
 watch run
 check_eq "T10c4 max 1600000 >= quota, block" "$(state_get '.enforced')" "block"
 setup_run
-write_conf total monthly 1 block 0 128000 1080
+write_conf total monthly 1 block 0 128000 8388
 rm -f "$STATE"
 watch run
 nic_set 500000 500000
 watch run
 check_eq "T10d1 setup in 500000" "$(state_get '.in')" "500000"
-write_conf out monthly 1 block 0 128000 1080
+write_conf out monthly 1 block 0 128000 8388
 watch run
 check_eq "T10d2 signature change resets in" "$(state_get '.in')" "0"
 check_eq "T10d3 signature change resets out" "$(state_get '.out')" "0"
 
 echo "=== T11: whole-VPS NIC counting ==="
 setup_run
-write_conf total monthly 1 block 0 128000 1080
+write_conf total monthly 1 block 0 128000 8388
 rm -f "$STATE"
 watch run
 nic_set 1000000 2000000
@@ -393,17 +411,17 @@ watch run
 check_eq "T11b5 after reboot delta in" "$(state_get '.in')" "1100000"
 check_eq "T11b6 after reboot delta out" "$(state_get '.out')" "2200000"
 setup_run
-iptables -A INPUT -p tcp --dport 1080
-iptables -A OUTPUT -p tcp --sport 1080
-jq -n '{in: 5000000, out: 6000000, last_in: 600000, last_out: 1200000, period_start: 1, period_end: 9999999999, mode: "total", period: "monthly", start_day: 1, port: 1080, enforced: ""}' > "$STATE"
+iptables -A INPUT -p tcp --dport 8388
+iptables -A OUTPUT -p tcp --sport 8388
+jq -n '{in: 5000000, out: 6000000, last_in: 600000, last_out: 1200000, period_start: 1, period_end: 9999999999, mode: "total", period: "monthly", start_day: 1, port: 8388, enforced: ""}' > "$STATE"
 watch run
 check_eq "T11c1 scope switch resets in" "$(state_get '.in')" "0"
 check_eq "T11c2 scope switch resets out" "$(state_get '.out')" "0"
 check_eq "T11c3 scope now host" "$(state_get '.scope')" "host"
-if grep -q "dport 1080" "$T/run/ipt.rules" 2>/dev/null; then FAIL=$((FAIL+1)); echo "FAIL: T11c4 old INPUT rule deleted"; else PASS=$((PASS+1)); echo "PASS: T11c4 old INPUT rule deleted"; fi
-if grep -q "sport 1080" "$T/run/ipt.rules" 2>/dev/null; then FAIL=$((FAIL+1)); echo "FAIL: T11c5 old OUTPUT rule deleted"; else PASS=$((PASS+1)); echo "PASS: T11c5 old OUTPUT rule deleted"; fi
+if grep -q "dport 8388" "$T/run/ipt.rules" 2>/dev/null; then FAIL=$((FAIL+1)); echo "FAIL: T11c4 old INPUT rule deleted"; else PASS=$((PASS+1)); echo "PASS: T11c4 old INPUT rule deleted"; fi
+if grep -q "sport 8388" "$T/run/ipt.rules" 2>/dev/null; then FAIL=$((FAIL+1)); echo "FAIL: T11c5 old OUTPUT rule deleted"; else PASS=$((PASS+1)); echo "PASS: T11c5 old OUTPUT rule deleted"; fi
 setup_run
-write_conf total monthly 1 block 0 128000 1080
+write_conf total monthly 1 block 0 128000 8388
 rm -f "$STATE"
 watch run
 rm -rf "$T/run/sysfs/eth0"
@@ -412,7 +430,7 @@ check_eq "T11d1 unreadable sysfs keeps in 0" "$(state_get '.in')" "0"
 
 echo "=== T12: google whitelist ==="
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog12a.out" 2>&1
 check_eq "T12a1 toggle on exit 0" "$?" "0"
 check_eq "T12a2 flag 1" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
@@ -441,7 +459,7 @@ if jq -e '.route' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T
 check_out "T12b4 toggle off message" "$T/run/goog12b.out" "谷歌服务：已关闭"
 check_out "T12b5 info google off" "$INFO" "谷歌服务：关"
 setup_run; clean_sys
-env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+env ACTION=add GOOGLE_WHITELIST=1 SS_PORT=8388 SS_PASS=testpass123 \
   PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add12c.out" 2>&1
 check_eq "T12c1 add with whitelist env exit 0" "$?" "0"
@@ -454,7 +472,7 @@ setup_run; clean_sys
 env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog12d.out" 2>&1
 check_eq "T12d1 toggle with no node exit 0" "$?" "0"
 check_eq "T12d2 flag set 1 with no node" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 check_eq "T12d3 later add applies route" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
 check_eq "T12d4 later add applies geoip route" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
 check "T12d5 later add downloads geoip" test -s "$GEOIP"
@@ -462,7 +480,7 @@ check "T12d5 later add downloads geoip" test -s "$GEOIP"
 echo "=== T13: menu (pty) ==="
 setup_run; clean_sys
 python3 /home/hatch/workspace/vx/tests/pty-menu.py menu "$T/run/menu13.out"
-check_out "T13a1 menu title Socks5" "$T/run/menu13.out" "Socks5 服务端管理"
+check_out "T13a1 menu title SS" "$T/run/menu13.out" "Shadowsocks 服务端管理"
 check_out "T13a2 menu item 1 add" "$T/run/menu13.out" "1) 添加节点"
 check_out "T13a3 menu item 5 traffic" "$T/run/menu13.out" "5) 流量设置"
 check_out "T13a4 menu item 6 google off" "$T/run/menu13.out" "6) 谷歌服务（当前：关）"
@@ -473,7 +491,7 @@ check_out "T13a8 menu item 7 update" "$T/run/menu13.out" "7) 更新脚本"
 python3 /home/hatch/workspace/vx/tests/pty-menu.py menu-loop "$T/run/menu13b.out"
 check_out "T13b1 view no node hint" "$T/run/menu13b.out" "没有节点，请先选 1 添加节点"
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 python3 /home/hatch/workspace/vx/tests/pty-menu.py google "$T/run/menu13c.out"
 check_out "T13c1 menu google toggle on" "$T/run/menu13c.out" "谷歌服务：已开启"
 check_out "T13c2 menu shows google on" "$T/run/menu13c.out" "6) 谷歌服务（当前：开）"
@@ -493,7 +511,7 @@ check_eq "T13f2 menu google no node flag 1" "$(grep '^GOOGLE_WHITELIST=' "$CONF"
 
 echo "=== T14: update script ==="
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
 cp "$SCONF" "$T/run/sconf.before"
 cp "$CONF" "$T/run/conf.before"
@@ -536,7 +554,7 @@ check_eq "T14e1 positional update exit 0" "$?" "0"
 check_out "T14e2 backup replaced" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
 check_out "T14e3 updated message" "$T/run/upd14e.out" "脚本已更新到最新"
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 python3 /home/hatch/workspace/vx/tests/pty-menu.py update "$T/run/menu14f.out"
 check_out "T14f1 menu shows update item" "$T/run/menu14f.out" "7) 更新脚本"
 check_out "T14f2 menu shows exit 8" "$T/run/menu14f.out" "8) 退出脚本"
@@ -566,7 +584,7 @@ rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
 env PATH="$T/bin-clean:$T/sysbin" TQ_TEST_ROOT="$T/run" TQ_SYSFS_ROOT="$T/run/sysfs" TQ_IFACE=eth0 \
   HOME="$T/home" LC_ALL=C TZ=UTC S5_BIN="$T/s5bin/s5" S5_BACKUP="$T/s5bin/s5-install.sh" \
-  ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  ACTION=add SS_PORT=8388 SS_PASS=testpass123 \
   ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add15a.out" 2>&1
 check_eq "T15a1 clean-env add exit 0" "$?" "0"
@@ -582,7 +600,7 @@ setup_run; clean_sys
 rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
 : > "$T/run/log"
 touch "$T/run/fake-ip-fail"
-env ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+env ACTION=add SS_PORT=8388 SS_PASS=testpass123 \
   PUBLIC_IP= ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add15b.out" 2>&1
 check_eq "T15b1 wget-fallback add exit 0" "$?" "0"
@@ -604,7 +622,7 @@ setup_run; clean_sys
 rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
 : > "$T/run/log"
 touch "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
-env ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+env ACTION=add SS_PORT=8388 SS_PASS=testpass123 \
   PUBLIC_IP= ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add15d.out" 2>&1
 check_eq "T15d1 all-ip-fail add exit 0" "$?" "0"
@@ -615,7 +633,7 @@ check "T15d5 info exists" test -f "$INFO"
 rm -f "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
 # T15e: curl fails for install.sh — wget retries, backup saved
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 rm -f "$T/s5bin/s5-install.sh"
 : > "$T/run/log"
 printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
@@ -636,7 +654,7 @@ rm -f "$T/run/fake-install-fail" "$T/run/fake-wget-install-fail"
 echo "=== T16: geoip google whitelist ==="
 # T16a: toggle on builds both rule files; config has both rule_sets; sing-box check passes
 setup_run; clean_sys
-add_node 1080 testuser testpass123
+add_node 8388 testpass123
 env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog16a.out" 2>&1
 check_eq "T16a1 toggle on exit 0" "$?" "0"
 check "T16a2 geosite exists" test -s "$GEOSITE"
@@ -652,7 +670,7 @@ check_eq "T16a10 sing-box check passes with whitelist" "$?" "0"
 # T16b: goog.json download fails (curl + wget) — add with whitelist dies clearly, no half whitelist
 setup_run; clean_sys
 touch "$T/run/fake-goog-fail" "$T/run/fake-wget-goog-fail"
-env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+env ACTION=add GOOGLE_WHITELIST=1 SS_PORT=8388 SS_PASS=testpass123 \
   PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add16b.out" 2>&1
 if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T16b1 geoip download fail must fail add"; else PASS=$((PASS+1)); echo "PASS: T16b1 geoip download fail must fail add"; fi
@@ -663,7 +681,7 @@ rm -f "$T/run/fake-goog-fail" "$T/run/fake-wget-goog-fail"
 # T16c: curl fails for goog.json, wget fallback still builds geoip
 setup_run; clean_sys
 touch "$T/run/fake-goog-fail"
-env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+env ACTION=add GOOGLE_WHITELIST=1 SS_PORT=8388 SS_PASS=testpass123 \
   PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add16c.out" 2>&1
 check_eq "T16c1 wget-fallback add exit 0" "$?" "0"
@@ -677,6 +695,21 @@ check_out "T16d3 geoip in apply_whitelist" "$SCRIPT" "geoip-google"
 check_out "T16d4 delete removes geoip" "$SCRIPT" '"$GEOIP_SRS"'
 check_out "T16d5 geoip srs var" "$SCRIPT" 'GEOIP_SRS='
 check_out "T16d6 rule-set compile" "$SCRIPT" "rule-set compile"
+
+echo "=== T17: shadowsocks specifics ==="
+setup_run; clean_sys
+add_node 8388 testpass123
+check_eq "T17a1 inbound type shadowsocks" "$(jq -r '.inbounds[0].type' "$SCONF")" "shadowsocks"
+check_eq "T17a2 method aes-128-gcm" "$(jq -r '.inbounds[0].method' "$SCONF")" "aes-128-gcm"
+check_eq "T17a3 default port 8388" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8388"
+if jq -e '.inbounds[0].users' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T17a4 no users field"; else PASS=$((PASS+1)); echo "PASS: T17a4 no users field"; fi
+check "T17a5 link decodes" ss_link_ok "$INFO" "testpass123" "198.51.100.20:8388"
+check_out "T17a6 info proto ss" "$INFO" "协议：ss"
+check_out "T17a7 info method" "$INFO" "加密：aes-128-gcm"
+check_no_out "T17a8 info no username" "$INFO" "用户名"
+check "T17a9 sing-box check passes" sing-box check -c "$SCONF"
+check "T17b1 no socks5 string in script" no_socks5
+check "T17b2 no socks inbound type in script" no_socks_type
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"
