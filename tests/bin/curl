@@ -24,6 +24,17 @@ case "$url" in
     mkdir -p "$(dirname "$out")"
     printf 'SRS\x01FAKE-GEOSITE-GOOGLE' > "$out"
     ;;
+  *bestmiao/s5/main/install.sh*)
+    mkdir -p "$(dirname "$out")"
+    if [ -f "$TQ_TEST_ROOT/fake-install-fail" ]; then
+      exit 1
+    fi
+    if [ -f "$TQ_TEST_ROOT/fake-install.sh" ]; then
+      cp "$TQ_TEST_ROOT/fake-install.sh" "$out"
+    else
+      : > "$out"
+    fi
+    ;;
   *api.ipify.org*)
     printf '198.51.100.20'
     ;;

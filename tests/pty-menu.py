@@ -47,13 +47,18 @@ if mode == "delete":
     ENV["ACTION"] = "delete"
 if mode == "edit":
     ENV["ACTION"] = "edit"
+if mode == "update":
+    open(f"{T}/run/fake-install.sh", "w").write(
+        "#!/usr/bin/env bash\necho FAKE-NEW-S5-SCRIPT\n"
+    )
 
 FEEDS = {
-    "menu": [b"\n", b"7\n"],
-    "menu-loop": [b"2\n", b"7\n"],
-    "google": [b"6\n", b"7\n"],
-    "google-nonode": [b"6\n", b"7\n"],
-    "traffic-settings": [b"5\n", b"max\n", b"quarterly\n", b"15\n", b"throttle\n", b"180G\n", b"250K\n", b"7\n"],
+    "menu": [b"\n", b"8\n"],
+    "menu-loop": [b"2\n", b"8\n"],
+    "google": [b"6\n", b"8\n"],
+    "google-nonode": [b"6\n", b"8\n"],
+    "traffic-settings": [b"5\n", b"max\n", b"quarterly\n", b"15\n", b"throttle\n", b"180G\n", b"250K\n", b"8\n"],
+    "update": [b"7\n", b"8\n"],
     "edit": [b"8443\n", b"\n", b"\n"],
     "delete": [b"\n"],
 }

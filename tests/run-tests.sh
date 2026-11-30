@@ -10,6 +10,9 @@ export LC_ALL=C
 export S5_BIN="$T/s5bin/s5"
 export S5_BACKUP="$T/s5bin/s5-install.sh"
 mkdir -p "$T/s5bin"
+mkdir -p "$T/bin"
+cp -f /home/hatch/workspace/vx/tests/bin/* "$T/bin/"
+chmod +x "$T/bin/"* 2>/dev/null || true
 SYSFS="$T/run/sysfs"
 nic_set() {
   mkdir -p "$SYSFS/eth0/statistics"
@@ -445,9 +448,10 @@ check_out "T13a1 menu title Socks5" "$T/run/menu13.out" "Socks5 服务端管理"
 check_out "T13a2 menu item 1 add" "$T/run/menu13.out" "1) 添加节点"
 check_out "T13a3 menu item 5 traffic" "$T/run/menu13.out" "5) 流量设置"
 check_out "T13a4 menu item 6 google off" "$T/run/menu13.out" "6) 谷歌服务（当前：关）"
-check_out "T13a5 menu item 7 exit" "$T/run/menu13.out" "7) 退出脚本"
+check_out "T13a5 menu item 8 exit" "$T/run/menu13.out" "8) 退出脚本"
 check_no_out "T13a6 menu no preset" "$T/run/menu13.out" "载入预设"
 check_no_out "T13a7 menu no vx" "$T/run/menu13.out" "vx"
+check_out "T13a8 menu item 7 update" "$T/run/menu13.out" "7) 更新脚本"
 python3 /home/hatch/workspace/vx/tests/pty-menu.py menu-loop "$T/run/menu13b.out"
 check_out "T13b1 view no node hint" "$T/run/menu13b.out" "没有节点，请先选 1 添加节点"
 setup_run; clean_sys
@@ -468,6 +472,58 @@ setup_run; clean_sys
 python3 /home/hatch/workspace/vx/tests/pty-menu.py google-nonode "$T/run/menu13f.out"
 check_out "T13f1 menu google no node still toggles" "$T/run/menu13f.out" "谷歌服务：已开启"
 check_eq "T13f2 menu google no node flag 1" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
+
+echo "=== T14: update script ==="
+setup_run; clean_sys
+add_node 1080 testuser testpass123
+printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
+cp "$SCONF" "$T/run/sconf.before"
+cp "$CONF" "$T/run/conf.before"
+cp "$INFO" "$T/run/info.before"
+env ACTION=update bash "$SCRIPT" < /dev/null > "$T/run/upd14a.out" 2>&1
+check_eq "T14a1 update exit 0" "$?" "0"
+check_out "T14a2 backup replaced" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
+check "T14a3 backup equals fake" cmp -s "$S5_BACKUP" "$T/run/fake-install.sh"
+check "T14a4 sconf unchanged" cmp -s "$SCONF" "$T/run/sconf.before"
+check "T14a5 conf unchanged" cmp -s "$CONF" "$T/run/conf.before"
+check "T14a6 info unchanged" cmp -s "$INFO" "$T/run/info.before"
+check_out "T14a7 updated message" "$T/run/upd14a.out" "脚本已更新到最新"
+check_eq "T14a8 sing-box still active" "$(cat "$T/run/sing-box.active")" "1"
+check "T14a9 s5 shortcut still executable" test -x "$S5_BIN"
+check_out "T14a10 s5 shortcut has s5 url" "$S5_BIN" "bestmiao/s5/main/install.sh"
+cp "$T/run/fake-install.sh" "$S5_BACKUP"
+env ACTION=update bash "$SCRIPT" < /dev/null > "$T/run/upd14b.out" 2>&1
+check_eq "T14b1 already-latest exit 0" "$?" "0"
+check_out "T14b2 already-latest message" "$T/run/upd14b.out" "脚本已是最新"
+check "T14b3 backup still fake" cmp -s "$S5_BACKUP" "$T/run/fake-install.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'if [; then' > "$T/run/fake-install.sh"
+printf '%s\n' 'OLD-SCRIPT-SENTINEL' > "$S5_BACKUP"
+env ACTION=update bash "$SCRIPT" < /dev/null > "$T/run/upd14c.out" 2>&1
+if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T14c1 invalid must fail"; else PASS=$((PASS+1)); echo "PASS: T14c1 invalid must fail"; fi
+check_out "T14c2 backup still sentinel" "$S5_BACKUP" "OLD-SCRIPT-SENTINEL"
+check_no_out "T14c3 backup has no bad content" "$S5_BACKUP" "if [; then"
+check_out "T14c4 verify-failed message" "$T/run/upd14c.out" "校验未通过"
+rm -f "$T/run/fake-install.sh"
+touch "$T/run/fake-install-fail"
+printf '%s\n' 'OLD-SCRIPT-SENTINEL' > "$S5_BACKUP"
+env ACTION=update bash "$SCRIPT" < /dev/null > "$T/run/upd14d.out" 2>&1
+if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T14d1 download fail must fail"; else PASS=$((PASS+1)); echo "PASS: T14d1 download fail must fail"; fi
+check_out "T14d2 backup still sentinel" "$S5_BACKUP" "OLD-SCRIPT-SENTINEL"
+check_out "T14d3 download-failed message" "$T/run/upd14d.out" "下载最新脚本失败"
+rm -f "$T/run/fake-install-fail"
+printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
+printf '%s\n' 'OLD-SCRIPT-SENTINEL' > "$S5_BACKUP"
+bash "$SCRIPT" update < /dev/null > "$T/run/upd14e.out" 2>&1
+check_eq "T14e1 positional update exit 0" "$?" "0"
+check_out "T14e2 backup replaced" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
+check_out "T14e3 updated message" "$T/run/upd14e.out" "脚本已更新到最新"
+setup_run; clean_sys
+add_node 1080 testuser testpass123
+python3 /home/hatch/workspace/vx/tests/pty-menu.py update "$T/run/menu14f.out"
+check_out "T14f1 menu shows update item" "$T/run/menu14f.out" "7) 更新脚本"
+check_out "T14f2 menu shows exit 8" "$T/run/menu14f.out" "8) 退出脚本"
+check_out "T14f3 menu update already-latest" "$T/run/menu14f.out" "脚本已是最新"
+check_out "T14f4 backup is fake new" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"

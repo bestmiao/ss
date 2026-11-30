@@ -1054,7 +1054,40 @@ EOF
     warn "写入 $S5_BIN 失败"
   fi
   chmod +x "$S5_BIN" 2>/dev/null || true
-  curl -fsSL "$S5_URL" -o "$S5_BACKUP" 2>/dev/null || warn "保存 s5 备份失败（GitHub 连不上），s5 离线时无法用备份打开菜单"
+  if [ "${1:-}" = "nodownload" ]; then
+    return 0
+  fi
+  local _s5_tmp
+  _s5_tmp="$(mktemp)"
+  if curl -fsSL "$S5_URL" -o "$_s5_tmp" 2>/dev/null && bash -n "$_s5_tmp" 2>/dev/null; then
+    cp "$_s5_tmp" "$S5_BACKUP" 2>/dev/null || warn "保存 s5 备份失败"
+  else
+    warn "保存 s5 备份失败（GitHub 连不上或脚本校验未通过），s5 离线时无法用备份打开菜单"
+  fi
+  rm -f "$_s5_tmp"
+}
+
+update_script() {
+  local _upd_tmp
+  _upd_tmp="$(mktemp)"
+  if ! curl -fsSL "$S5_URL" -o "$_upd_tmp" 2>/dev/null; then
+    rm -f "$_upd_tmp"
+    die "更新失败：下载最新脚本失败"
+  fi
+  if ! bash -n "$_upd_tmp" 2>/dev/null; then
+    rm -f "$_upd_tmp"
+    die "更新失败：下载的脚本校验未通过，已保留旧脚本"
+  fi
+  if cmp -s "$_upd_tmp" "$S5_BACKUP" 2>/dev/null; then
+    rm -f "$_upd_tmp"
+    info "脚本已是最新，无需更新"
+    return 0
+  fi
+  cp "$_upd_tmp" "$S5_BACKUP" || die "更新失败：写入 $S5_BACKUP 失败"
+  chmod +x "$S5_BACKUP" 2>/dev/null || true
+  rm -f "$_upd_tmp"
+  install_s5_shortcut nodownload
+  info "脚本已更新到最新，节点配置未变"
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -1077,12 +1110,13 @@ done
 if [ "$#" -gt 0 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
   echo "用法：sudo ./install.sh"
   echo "Socks5 一键安装：SOCKS5 代理 + 整机流量统计"
-  echo "动作：add view edit delete traffic-settings google"
+  echo "动作：add view edit delete traffic-settings google update"
   echo "环境变量：PORT ENABLE_BBR ACTION PUBLIC_IP TQ_MODE TQ_PERIOD TQ_START TQ_LIMIT TQ_QUOTA TQ_RATE TQ_IFACE SOCKS5_PORT SOCKS5_USER SOCKS5_PASS NO_SOCKS5"
   echo "参数：--socks5-port 端口（默认 1080） --socks5-user 用户名（默认随机） --socks5-pass 密码（默认随机） --no-socks5 跳过 SOCKS5"
   exit 0
 fi
 if [ "$#" -gt 0 ] && [ "$1" = "--show-traffic" ]; then traffic_status; exit 0; fi
+if [ "$#" -gt 0 ] && [ "$1" = "update" ] && [ -z "${ACTION:-}" ]; then ACTION="update"; fi
 
 if [ -f /etc/os-release ]; then
   . /etc/os-release
@@ -1100,7 +1134,11 @@ done
 S5_URL="${S5_URL:-https://raw.githubusercontent.com/bestmiao/s5/main/install.sh}"
 S5_BIN="${S5_BIN:-/usr/local/bin/s5}"
 S5_BACKUP="${S5_BACKUP:-/usr/local/bin/s5-install.sh}"
-install_s5_shortcut
+if [ "${ACTION:-}" = "update" ]; then
+  install_s5_shortcut nodownload
+else
+  install_s5_shortcut
+fi
 
 ACTION="${ACTION:-}"
 INTERACTIVE=0
@@ -1119,9 +1157,10 @@ while :; do
     else
       echo "  6) 谷歌服务（当前：关）"
     fi
-    echo "  7) 退出脚本"
+    echo "  7) 更新脚本"
+    echo "  8) 退出脚本"
     menu_ans=""
-    if ! read -rp "请选择 [1-7，默认 2]: " menu_ans; then
+    if ! read -rp "请选择 [1-8，默认 2]: " menu_ans; then
       echo ""
       exit 0
     fi
@@ -1133,7 +1172,8 @@ while :; do
       4|delete) ACTION="delete" ;;
       5|traffic-settings|tq) ACTION="traffic-settings" ;;
       6|google) ACTION="google" ;;
-      7|exit|quit) exit 0 ;;
+      7|update) ACTION="update" ;;
+      8|exit|quit) exit 0 ;;
       *) ACTION="view" ;;
     esac
   fi
@@ -1159,6 +1199,7 @@ while :; do
       ;;
     traffic-settings) edit_traffic ;;
     google) toggle_google ;;
+    update) update_script ;;
     traffic) traffic_status ;;
     *) die "ACTION 无效：$ACTION" ;;
   esac
