@@ -2,6 +2,15 @@
 echo "sing-box $*" >> "$TQ_TEST_ROOT/log"
 case "$1" in
   version) echo "sing-box version 1.14.6 (go1.25.0 linux/amd64)" ;;
+  rule-set)
+    out=""; prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--output" ]; then out="$a"; prev=""; continue; fi
+      case "$a" in --output) prev="--output" ;; esac
+    done
+    if [ -n "$out" ]; then mkdir -p "$(dirname "$out")"; printf 'SRS\x02FAKE-GEOIP-GOOGLE' > "$out"; fi
+    exit 0
+    ;;
   check)
     cfg=""
     prev=""

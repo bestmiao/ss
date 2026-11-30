@@ -161,6 +161,8 @@ TQ_WATCH="/usr/local/bin/traffic-watch"
 GEOSITE_DIR="/usr/local/share/sing-box"
 GEOSITE_SRS="$GEOSITE_DIR/geosite-google.srs"
 GEOSITE_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs"
+GEOIP_SRS="$GEOSITE_DIR/geoip-google.srs"
+GEOIP_JSON_URL="https://www.gstatic.com/ipranges/goog.json"
 
 write_tq_conf() {
   TQ_MODE="${TQ_MODE:-total}"; TQ_PERIOD="${TQ_PERIOD:-monthly}"; TQ_START="${TQ_START:-1}"
@@ -300,7 +302,7 @@ delete_node() {
   systemctl disable sing-box 2>/dev/null || true
   systemctl disable --now traffic-watch.timer 2>/dev/null || true
   local deleted="" f
-  for f in "$config_file" "$TQ_CONF" "$TQ_STATE" "$TQ_WATCH" "$GEOSITE_SRS" \
+  for f in "$config_file" "$TQ_CONF" "$TQ_STATE" "$TQ_WATCH" "$GEOSITE_SRS" "$GEOIP_SRS" \
     /etc/systemd/system/traffic-watch.service /etc/systemd/system/traffic-watch.timer \
     /etc/systemd/system/sing-box.service \
     "$INFO_FILE"; do
@@ -805,11 +807,35 @@ ensure_geosite() {
   mv "$GEOSITE_SRS.tmp" "$GEOSITE_SRS"
 }
 
+ensure_geoip() {
+  mkdir -p "$GEOSITE_DIR"
+  if [ -s "$GEOIP_SRS" ]; then return 0; fi
+  if ! command -v sing-box >/dev/null 2>&1; then
+    warn "sing-box 未安装，谷歌 IP 名单将在添加节点时生成"
+    return 0
+  fi
+  info "下载谷歌 IP 名单数据..."
+  local _gj="$GEOSITE_DIR/goog.json.tmp" _src="$GEOSITE_DIR/geoip-google.json.tmp" _n
+  download_file "$GEOIP_JSON_URL" "$_gj" || die "下载谷歌 IP 名单失败（goog.json 拉不到，检查网络后重试）"
+  [ -s "$_gj" ] || die "下载的谷歌 IP 名单为空"
+  jq -e '.prefixes | type == "array" and length > 0' "$_gj" >/dev/null 2>&1 || die "下载的谷歌 IP 名单格式不对（不是有效的 goog.json）"
+  jq '{version: 3, rules: [{ip_cidr: [.prefixes[] | (.ipv4Prefix // .ipv6Prefix) // empty]}]}' "$_gj" > "$_src" \
+    || die "生成谷歌 IP 规则失败"
+  _n="$(jq -r '.rules[0].ip_cidr | length' "$_src" 2>/dev/null || echo 0)"
+  [ "$_n" -ge 1 ] 2>/dev/null || die "谷歌 IP 名单里没有可用网段"
+  sing-box rule-set compile --output "$GEOIP_SRS.tmp" "$_src" 2>/dev/null \
+    || die "编译谷歌 IP 名单失败（sing-box rule-set compile 未通过）"
+  [ -s "$GEOIP_SRS.tmp" ] || die "编译出的谷歌 IP 名单为空"
+  [ "$(head -c 3 "$GEOIP_SRS.tmp")" = "SRS" ] || die "编译出的谷歌 IP 名单格式不对"
+  mv "$GEOIP_SRS.tmp" "$GEOIP_SRS"
+  rm -f "$_gj" "$_src"
+}
+
 apply_whitelist() {
   local cfg="$1" on="$2"
   if [ "$on" = "1" ]; then
-    jq --arg path "$GEOSITE_SRS" \
-      '.route = {rule_set: [{tag: "geosite-google", type: "local", format: "binary", path: $path}], rules: [{rule_set: "geosite-google", outbound: "direct"}, {outbound: "blocked"}]}' \
+    jq --arg geosite "$GEOSITE_SRS" --arg geoip "$GEOIP_SRS" \
+      '.route = {rule_set: [{tag: "geosite-google", type: "local", format: "binary", path: $geosite}, {tag: "geoip-google", type: "local", format: "binary", path: $geoip}], rules: [{rule_set: "geosite-google", outbound: "direct"}, {rule_set: "geoip-google", outbound: "direct"}, {outbound: "blocked"}]}' \
       "$cfg" > "$cfg.tmp" || die "写入白名单规则失败"
   else
     jq 'del(.route)' "$cfg" > "$cfg.tmp" || die "移除白名单规则失败"
@@ -831,6 +857,7 @@ toggle_google() {
   if [ "$cur" = "1" ]; then new_state="0"; else new_state="1"; fi
   if [ "$new_state" = "1" ]; then
     ensure_geosite
+    ensure_geoip
   fi
   if [ -f "$TQ_CONF" ]; then
     TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
@@ -1006,6 +1033,7 @@ do_add() {
 
   if [ "${GOOGLE_WHITELIST:-0}" = "1" ]; then
     ensure_geosite
+    ensure_geoip
     apply_whitelist "$config_file" 1
   fi
 

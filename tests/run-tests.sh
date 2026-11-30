@@ -29,6 +29,7 @@ STATE=/usr/local/etc/sing-box/traffic.json
 SCONF=/usr/local/etc/sing-box/config.json
 INFO=/root/socks5-info.txt
 GEOSITE=/usr/local/share/sing-box/geosite-google.srs
+GEOIP=/usr/local/share/sing-box/geoip-google.srs
 
 check() {
   local name="$1"; shift
@@ -106,8 +107,8 @@ write_sconf() {
   mkdir -p "$(dirname "$SCONF")"
   local port="$1" user="$2" pass="$3" gw="${4:-0}"
   if [ "$gw" = "1" ]; then
-    jq -n --argjson port "$port" --arg user "$user" --arg pass "$pass" --arg path "$GEOSITE" \
-      '{log:{level:"warn"},inbounds:[{type:"socks",listen:"0.0.0.0",listen_port:$port,users:[{username:$user,password:$pass}]}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}],route:{rule_set:[{tag:"geosite-google",type:"local",format:"binary",path:$path}],rules:[{rule_set:"geosite-google",outbound:"direct"},{outbound:"blocked"}]}}' > "$SCONF"
+    jq -n --argjson port "$port" --arg user "$user" --arg pass "$pass" --arg geosite "$GEOSITE" --arg geoip "$GEOIP" \
+      '{log:{level:"warn"},inbounds:[{type:"socks",listen:"0.0.0.0",listen_port:$port,users:[{username:$user,password:$pass}]}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}],route:{rule_set:[{tag:"geosite-google",type:"local",format:"binary",path:$geosite},{tag:"geoip-google",type:"local",format:"binary",path:$geoip}],rules:[{rule_set:"geosite-google",outbound:"direct"},{rule_set:"geoip-google",outbound:"direct"},{outbound:"blocked"}]}}' > "$SCONF"
   else
     jq -n --argjson port "$port" --arg user "$user" --arg pass "$pass" \
       '{log:{level:"warn"},inbounds:[{type:"socks",listen:"0.0.0.0",listen_port:$port,users:[{username:$user,password:$pass}]}],outbounds:[{type:"direct",tag:"direct"},{type:"block",tag:"blocked"}]}' > "$SCONF"
@@ -117,6 +118,7 @@ write_sconf() {
 watch() { "$WATCH" "$@"; }
 state_get() { jq -r "$1 // empty" "$STATE" 2>/dev/null || true; }
 geosite_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x01FAKE-GEOSITE-GOOGLE' > "$GEOSITE"; }
+geoip_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x02FAKE-GEOIP-GOOGLE' > "$GEOIP"; }
 add_node() {
   env ACTION=add SOCKS5_PORT="${1:-1080}" SOCKS5_USER="${2:-testuser}" SOCKS5_PASS="${3:-testpass123}" \
     PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
@@ -261,11 +263,14 @@ check_out "T7b4 info user newuser" "$INFO" "用户名：newuser"
 check_out "T7b5 info link new creds" "$INFO" "socks5://newuser:newpass123@198.51.100.20:8443"
 setup_run; clean_sys
 geosite_on
+geoip_on
 write_sconf 1080 testuser testpass123 1
 write_conf total monthly 1 block 0 128000 1080 1
 printf '8444\n\n\n' | env ACTION=edit bash "$SCRIPT" > "$T/run/edit7c.out" 2>&1
 check_eq "T7c1 edit with whitelist exit 0" "$?" "0"
 check_eq "T7c2 edit keeps route" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
+check_eq "T7c5 edit keeps geoip route" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+check_eq "T7c6 edit keeps geoip rule" "$(jq -r '.route.rules[1].rule_set' "$SCONF")" "geoip-google"
 check_eq "T7c3 edit keeps google flag" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
 check_eq "T7c4 edit port 8444" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8444"
 
@@ -282,6 +287,7 @@ check_nofile "T8b config gone" "$SCONF"
 check_nofile "T8c traffic.conf gone" "$CONF"
 check_nofile "T8d info gone" "$INFO"
 check_nofile "T8e geosite gone" "$GEOSITE"
+check_nofile "T8e2 geoip gone" "$GEOIP"
 check_nofile "T8f sing-box service gone" /etc/systemd/system/sing-box.service
 check_out "T8g ufw delete 1080/tcp" "$T/run/ufw.log" "delete allow 1080/tcp"
 check_eq "T8h sing-box stopped" "$(cat "$T/run/sing-box.active")" "0"
@@ -417,7 +423,14 @@ check_eq "T12a6 route rule_set format binary" "$(jq -r '.route.rule_set[0].forma
 check_eq "T12a7 route rule_set path" "$(jq -r '.route.rule_set[0].path' "$SCONF")" "$GEOSITE"
 check_eq "T12a8 rule google -> direct" "$(jq -r '.route.rules[0].outbound' "$SCONF")" "direct"
 check_eq "T12a9 rule google match" "$(jq -r '.route.rules[0].rule_set' "$SCONF")" "geosite-google"
-check_eq "T12a10 rule else -> blocked" "$(jq -r '.route.rules[1].outbound' "$SCONF")" "blocked"
+check_eq "T12a10 rule else -> blocked" "$(jq -r '.route.rules[2].outbound' "$SCONF")" "blocked"
+check_eq "T12a14 geoip rule_set tag" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+check_eq "T12a15 geoip rule_set type local" "$(jq -r '.route.rule_set[1].type' "$SCONF")" "local"
+check_eq "T12a16 geoip rule_set format binary" "$(jq -r '.route.rule_set[1].format' "$SCONF")" "binary"
+check_eq "T12a17 geoip rule_set path" "$(jq -r '.route.rule_set[1].path' "$SCONF")" "$GEOIP"
+check_eq "T12a18 rule geoip -> direct" "$(jq -r '.route.rules[1].outbound' "$SCONF")" "direct"
+check_eq "T12a19 rule geoip match" "$(jq -r '.route.rules[1].rule_set' "$SCONF")" "geoip-google"
+check "T12a20 geoip downloaded" test -s "$GEOIP"
 check_out "T12a11 toggle on message" "$T/run/goog12a.out" "谷歌服务：已开启"
 check_out "T12a12 info google on" "$INFO" "谷歌服务：开"
 check_eq "T12a13 sing-box still active" "$(cat "$T/run/sing-box.active")" "1"
@@ -433,6 +446,9 @@ env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_P
   bash "$SCRIPT" < /dev/null > "$T/run/add12c.out" 2>&1
 check_eq "T12c1 add with whitelist env exit 0" "$?" "0"
 check_eq "T12c2 add applies route" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
+check_eq "T12c4 add applies geoip route" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+check_eq "T12c5 add geoip rule direct" "$(jq -r '.route.rules[1].rule_set' "$SCONF")" "geoip-google"
+check "T12c6 add downloads geoip" test -s "$GEOIP"
 check_eq "T12c3 add keeps flag 1" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
 setup_run; clean_sys
 env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog12d.out" 2>&1
@@ -440,6 +456,8 @@ check_eq "T12d1 toggle with no node exit 0" "$?" "0"
 check_eq "T12d2 flag set 1 with no node" "$(grep '^GOOGLE_WHITELIST=' "$CONF" | cut -d= -f2)" "1"
 add_node 1080 testuser testpass123
 check_eq "T12d3 later add applies route" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
+check_eq "T12d4 later add applies geoip route" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+check "T12d5 later add downloads geoip" test -s "$GEOIP"
 
 echo "=== T13: menu (pty) ==="
 setup_run; clean_sys
@@ -614,6 +632,51 @@ touch "$T/run/fake-install-fail" "$T/run/fake-wget-install-fail"
 env ACTION=view bash "$SCRIPT" < /dev/null > "$T/run/view15f.out" 2>&1
 check_out "T15f1 warns github unreachable" "$T/run/view15f.out" "GitHub 连不上"
 rm -f "$T/run/fake-install-fail" "$T/run/fake-wget-install-fail"
+
+echo "=== T16: geoip google whitelist ==="
+# T16a: toggle on builds both rule files; config has both rule_sets; sing-box check passes
+setup_run; clean_sys
+add_node 1080 testuser testpass123
+env ACTION=google bash "$SCRIPT" < /dev/null > "$T/run/goog16a.out" 2>&1
+check_eq "T16a1 toggle on exit 0" "$?" "0"
+check "T16a2 geosite exists" test -s "$GEOSITE"
+check "T16a3 geoip exists" test -s "$GEOIP"
+check_eq "T16a4 rule_set count" "$(jq -r '.route.rule_set | length' "$SCONF")" "2"
+check_eq "T16a5 geosite tag" "$(jq -r '.route.rule_set[0].tag' "$SCONF")" "geosite-google"
+check_eq "T16a6 geoip tag" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+check_eq "T16a7 rules count" "$(jq -r '.route.rules | length' "$SCONF")" "3"
+check_eq "T16a8 geoip rule direct" "$(jq -r '.route.rules[1].outbound' "$SCONF")" "direct"
+check_eq "T16a9 blocked last" "$(jq -r '.route.rules[2].outbound' "$SCONF")" "blocked"
+sing-box check -c "$SCONF" >/dev/null 2>&1
+check_eq "T16a10 sing-box check passes with whitelist" "$?" "0"
+# T16b: goog.json download fails (curl + wget) — add with whitelist dies clearly, no half whitelist
+setup_run; clean_sys
+touch "$T/run/fake-goog-fail" "$T/run/fake-wget-goog-fail"
+env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add16b.out" 2>&1
+if [ "$?" = "0" ]; then FAIL=$((FAIL+1)); echo "FAIL: T16b1 geoip download fail must fail add"; else PASS=$((PASS+1)); echo "PASS: T16b1 geoip download fail must fail add"; fi
+check_out "T16b2 clear geoip error message" "$T/run/add16b.out" "下载谷歌 IP 名单失败"
+if jq -e '.route' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T16b3 no half whitelist route"; else PASS=$((PASS+1)); echo "PASS: T16b3 no half whitelist route"; fi
+check_nofile "T16b4 no geoip file on failure" "$GEOIP"
+rm -f "$T/run/fake-goog-fail" "$T/run/fake-wget-goog-fail"
+# T16c: curl fails for goog.json, wget fallback still builds geoip
+setup_run; clean_sys
+touch "$T/run/fake-goog-fail"
+env ACTION=add GOOGLE_WHITELIST=1 SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add16c.out" 2>&1
+check_eq "T16c1 wget-fallback add exit 0" "$?" "0"
+check "T16c2 geoip built via wget" test -s "$GEOIP"
+check_eq "T16c3 geoip tag via wget" "$(jq -r '.route.rule_set[1].tag' "$SCONF")" "geoip-google"
+rm -f "$T/run/fake-goog-fail"
+# T16d: static checks
+check_out "T16d1 goog.json url" "$SCRIPT" "gstatic.com/ipranges/goog.json"
+check_out "T16d2 ensure_geoip defined" "$SCRIPT" "ensure_geoip()"
+check_out "T16d3 geoip in apply_whitelist" "$SCRIPT" "geoip-google"
+check_out "T16d4 delete removes geoip" "$SCRIPT" '"$GEOIP_SRS"'
+check_out "T16d5 geoip srs var" "$SCRIPT" 'GEOIP_SRS='
+check_out "T16d6 rule-set compile" "$SCRIPT" "rule-set compile"
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"
