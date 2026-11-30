@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+echo "rc-service $*" >> "$TQ_TEST_ROOT/log"
+ACTIVE="$TQ_TEST_ROOT/sing-box.active"
+CROND="$TQ_TEST_ROOT/crond.active"
+rc=0
+case "$*" in
+  "sing-box status")
+    [ "$(cat "$ACTIVE" 2>/dev/null)" = "1" ] || rc=1
+    ;;
+  "sing-box start") echo 1 > "$ACTIVE" ;;
+  "sing-box stop") echo 0 > "$ACTIVE" ;;
+  "sing-box restart") echo 1 > "$ACTIVE" ;;
+  "crond status")
+    [ "$(cat "$CROND" 2>/dev/null)" = "1" ] || rc=1
+    ;;
+  "crond start") echo 1 > "$CROND" ;;
+  "crond stop") echo 0 > "$CROND" ;;
+  *) ;;
+esac
+exit $rc

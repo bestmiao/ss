@@ -112,6 +112,11 @@ clean_sys() {
   rm -f /usr/local/bin/ss /usr/local/bin/ss-install.sh /usr/local/bin/s5 /usr/local/bin/s5-install.sh /usr/local/bin/vx /usr/local/bin/vx-install.sh
   rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/xray.service /etc/systemd/system/xray@.service
   rm -f /etc/systemd/system/traffic-watch.service /etc/systemd/system/traffic-watch.timer
+  rm -f /etc/init.d/sing-box /etc/init.d/xray
+  if [ -f /etc/crontabs/root ]; then
+    grep -v "traffic-watch run" /etc/crontabs/root > /etc/crontabs/root.tmp 2>/dev/null || true
+    mv /etc/crontabs/root.tmp /etc/crontabs/root 2>/dev/null || true
+  fi
 }
 
 write_conf() {
@@ -146,7 +151,7 @@ state_get() { jq -r "$1 // empty" "$STATE" 2>/dev/null || true; }
 geosite_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x01FAKE-GEOSITE-GOOGLE' > "$GEOSITE"; }
 geoip_on() { mkdir -p /usr/local/share/sing-box; printf 'SRS\x02FAKE-GEOIP-GOOGLE' > "$GEOIP"; }
 add_node() {
-  env ACTION=add SS_PORT="${1:-8388}" SS_PASS="${2:-testpass123}" \
+  env ACTION=add SS_PORT="${1:-443}" SS_PASS="${2:-testpass123}" \
     PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
     bash "$SCRIPT" < /dev/null > "$T/run/add.out" 2>&1
 }
@@ -210,11 +215,11 @@ setup_run; clean_sys
 env ACTION=add PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
   bash "$SCRIPT" < /dev/null > "$T/run/add2.out" 2>&1
 check_eq "T2a add exit 0" "$?" "0"
-check_eq "T2b config port default 8388" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8388"
+check_eq "T2b config port default 443" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "443"
 _p="$(jq -r '.inbounds[0].password' "$SCONF")"
 if jq -e '.inbounds[0].users' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T2c no users field"; else PASS=$((PASS+1)); echo "PASS: T2c no users field"; fi
 if [[ "$_p" =~ ^[0-9a-f]{16}$ ]]; then PASS=$((PASS+1)); echo "PASS: T2d random pass 16 hex"; else FAIL=$((FAIL+1)); echo "FAIL: T2d random pass 16 hex (got=$_p)"; fi
-check "T2e link decodes random pass" ss_link_ok "$INFO" "$_p" "198.51.100.20:8388"
+check "T2e link decodes random pass" ss_link_ok "$INFO" "$_p" "198.51.100.20:443"
 
 echo "=== T3: CLI flags ==="
 setup_run; clean_sys
@@ -624,7 +629,7 @@ env ACTION=add SS_PORT=8388 SS_PASS=testpass123 \
   bash "$SCRIPT" < /dev/null > "$T/run/add15b.out" 2>&1
 check_eq "T15b1 wget-fallback add exit 0" "$?" "0"
 check_out "T15b2 info addr via wget" "$INFO" "地址：198.51.100.20"
-check_out "T15b3 wget called for ipify" "$T/run/log" "wget -qO- --timeout=8 https://api.ipify.org"
+check_out "T15b3 wget called for ipify" "$T/run/log" "wget -qO- --timeout=5 https://api.ipify.org"
 rm -f "$T/run/fake-ip-fail"
 # T15c: static checks
 check_out "T15c1 backup warn both missing" "$SCRIPT" "保存 ss 备份失败（curl 和 wget 都没装）"
@@ -717,18 +722,162 @@ check_out "T16d6 rule-set compile" "$SCRIPT" "rule-set compile"
 
 echo "=== T17: shadowsocks specifics ==="
 setup_run; clean_sys
-add_node 8388 testpass123
+add_node 443 testpass123
 check_eq "T17a1 inbound type shadowsocks" "$(jq -r '.inbounds[0].type' "$SCONF")" "shadowsocks"
 check_eq "T17a2 method aes-128-gcm" "$(jq -r '.inbounds[0].method' "$SCONF")" "aes-128-gcm"
-check_eq "T17a3 default port 8388" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8388"
+check_eq "T17a3 default port 443" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "443"
 if jq -e '.inbounds[0].users' "$SCONF" >/dev/null 2>&1; then FAIL=$((FAIL+1)); echo "FAIL: T17a4 no users field"; else PASS=$((PASS+1)); echo "PASS: T17a4 no users field"; fi
-check "T17a5 link decodes" ss_link_ok "$INFO" "testpass123" "198.51.100.20:8388"
+check "T17a5 link decodes" ss_link_ok "$INFO" "testpass123" "198.51.100.20:443"
 check_out "T17a6 info proto ss" "$INFO" "协议：ss"
 check_out "T17a7 info method" "$INFO" "加密：aes-128-gcm"
 check_no_out "T17a8 info no username" "$INFO" "用户名"
 check "T17a9 sing-box check passes" sing-box check -c "$SCONF"
 check "T17b1 no socks5 string in script" no_socks5
 check "T17b2 no socks inbound type in script" no_socks_type
+
+echo "=== T18: add-node hang bug (miao machine) ==="
+# 回归：选 1 添加节点、输完端口后卡死无输出。原因：check_port_free 用带 -p 的
+# ss 拖很久、fetch_url 三个地址依次试最长 24 秒全程静默、openssl rand 熵不够会堵。
+# 修法：/proc/net/tcp 优先（不带 -p）、取 IP 前打印进度、每地址超时 5 秒、
+# gen_ss_pass 优先 /dev/urandom。
+# T18a: ss 不可用 + 全部 IP 查询失败，添加不卡死、走到手动输入那步、配置有效
+setup_run; clean_sys
+rm -rf "$T/bin-noss" "$T/sysbin-noss"
+mkdir -p "$T/bin-noss" "$T/sysbin-noss"
+cp -f /home/hatch/workspace/vx/tests/bin/* "$T/bin-noss/"
+rm -f "$T/bin-noss/ss"
+chmod +x "$T/bin-noss/"* 2>/dev/null || true
+for d in /usr/bin /bin /usr/local/bin /usr/sbin /sbin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|jq|openssl|ss) continue ;; esac
+    [ -e "$T/sysbin-noss/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/sysbin-noss/$b" 2>/dev/null || true
+  done
+done
+touch "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
+: > "$T/run/log"
+_start18="$(date +%s)"
+env PATH="$T/bin-noss:$T/sysbin-noss" TQ_TEST_ROOT="$T/run" TQ_SYSFS_ROOT="$T/run/sysfs" TQ_IFACE=eth0 \
+  HOME="$T/home" LC_ALL=C TZ=UTC SS_BIN="$T/ssbin/ss" SS_BACKUP="$T/ssbin/ss-install.sh" \
+  ACTION=add SS_PORT=8443 SS_PASS=testpass123 \
+  PUBLIC_IP= ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add18.out" 2>&1
+_rc18=$?
+_end18="$(date +%s)"
+check_eq "T18a1 ss-missing + ip-fail add exit 0" "$_rc18" "0"
+check "T18a2 config valid json" jq -e . "$SCONF"
+check_eq "T18a3 config port 8443" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "8443"
+check_out "T18a4 progress printed before IP fetch" "$T/run/add18.out" "正在获取公网 IP"
+check_out "T18a5 warns cannot auto-get IP" "$T/run/add18.out" "无法自动获取公网 IP"
+check_out "T18a6 warns empty IP" "$T/run/add18.out" "公网 IP 为空"
+check_no_out "T18a7 no -p ss call" "$T/run/log" "ss -ltnpH"
+check_no_out "T18a8 no ss call at all" "$T/run/log" "ss -ltn"
+if [ $(( _end18 - _start18 )) -le 15 ]; then PASS=$((PASS+1)); echo "PASS: T18a9 add finished within 15s ($(( _end18 - _start18 ))s)"; else FAIL=$((FAIL+1)); echo "FAIL: T18a9 add finished within 15s (took $(( _end18 - _start18 ))s)"; fi
+rm -f "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
+# T18b: 静态检查：fetch 超时 5 秒、/dev/urandom 优先、取 IP 前有进度输出
+check_out "T18b1 fetch curl timeout 5" "$SCRIPT" "curl -4s --max-time 5"
+check_out "T18b2 fetch wget timeout 5" "$SCRIPT" "wget -qO- --timeout=5"
+check_out "T18b3 gen_ss_pass uses urandom" "$SCRIPT" "/dev/urandom"
+check_out "T18b4 IP fetch progress message" "$SCRIPT" "正在获取公网 IP"
+check_no_out "T18b5 no ss -ltnpH in script" "$SCRIPT" "ss -ltnpH"
+
+echo "=== T19: Alpine support ==="
+# T19a: Alpine 环境（apk + rc-service，无 systemctl/apt-get/ss），添加节点走通
+setup_run; clean_sys
+rm -rf "$T/bin-alpine" "$T/sysbin-alpine"
+mkdir -p "$T/bin-alpine" "$T/sysbin-alpine"
+cp -f /home/hatch/workspace/vx/tests/bin/* "$T/bin-alpine/"
+rm -f "$T/bin-alpine/systemctl" "$T/bin-alpine/apt-get" "$T/bin-alpine/ss" "$T/bin-alpine/curl" "$T/bin-alpine/wget"
+chmod +x "$T/bin-alpine/"* 2>/dev/null || true
+for d in /usr/bin /bin /usr/local/bin /usr/sbin /sbin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|jq|openssl|ss|systemctl|apt-get) continue ;; esac
+    [ -e "$T/sysbin-alpine/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/sysbin-alpine/$b" 2>/dev/null || true
+  done
+done
+: > "$T/run/log"
+echo 0 > "$T/run/crond.active"
+env PATH="$T/bin-alpine:$T/sysbin-alpine" TQ_TEST_ROOT="$T/run" TQ_SYSFS_ROOT="$T/run/sysfs" TQ_IFACE=eth0 \
+  HOME="$T/home" LC_ALL=C TZ=UTC SS_BIN="$T/ssbin/ss" SS_BACKUP="$T/ssbin/ss-install.sh" \
+  SS_OS_ID=alpine ACTION=add SS_PORT=443 SS_PASS=testpass123 \
+  PUBLIC_IP=198.51.100.20 ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add19.out" 2>&1
+check_eq "T19a1 alpine add exit 0" "$?" "0"
+check "T19a2 config valid json" jq -e . "$SCONF"
+check_eq "T19a3 alpine config port 443" "$(jq -r '.inbounds[0].listen_port' "$SCONF")" "443"
+check_out "T19a4 ensure_deps used apk" "$T/run/log" "apk add --no-cache curl wget jq openssl"
+check_out "T19a5 full deps via apk" "$T/run/log" "apk add --no-cache curl wget socat unzip jq ca-certificates gnupg openssl iproute2 iptables coreutils"
+check "T19a6 openrc init script exists" test -x /etc/init.d/sing-box
+check_out "T19a7 init script runs sing-box" /etc/init.d/sing-box "command_args=\"run -c /usr/local/etc/sing-box/config.json\""
+check_out "T19a8 rc-update add sing-box" "$T/run/log" "rc-update add sing-box default"
+check_out "T19a9 rc-service restart sing-box" "$T/run/log" "rc-service sing-box restart"
+check_out "T19a10 crond started for traffic watch" "$T/run/log" "rc-service crond start"
+check "T19a11 traffic cron line exists" grep -q "traffic-watch run" /etc/crontabs/root
+check_no_out "T19a12 no systemctl calls" "$T/run/log" "systemctl"
+check_no_out "T19a13 no apt-get calls" "$T/run/log" "apt-get"
+check_nofile "T19a14 no systemd unit on alpine" /etc/systemd/system/sing-box.service
+# T19b: Alpine 上删除节点清掉 OpenRC 服务和 cron 行
+env PATH="$T/bin-alpine:$T/sysbin-alpine" TQ_TEST_ROOT="$T/run" TQ_SYSFS_ROOT="$T/run/sysfs" TQ_IFACE=eth0 \
+  HOME="$T/home" LC_ALL=C TZ=UTC SS_BIN="$T/ssbin/ss" SS_BACKUP="$T/ssbin/ss-install.sh" \
+  SS_OS_ID=alpine ACTION=delete \
+  bash "$SCRIPT" <<'EOF' > "$T/run/del19.out" 2>&1
+y
+EOF
+check_eq "T19b1 alpine delete exit 0" "$?" "0"
+check_nofile "T19b2 init script removed" /etc/init.d/sing-box
+check_no_out "T19b3 cron line removed" /etc/crontabs/root "traffic-watch run"
+# T19c: 静态检查
+check_out "T19c1 detect_init defined" "$SCRIPT" "detect_init()"
+check_out "T19c2 detect_pkg defined" "$SCRIPT" "detect_pkg()"
+check_out "T19c3 pkg_install defined" "$SCRIPT" "pkg_install()"
+check_out "T19c4 os check allows alpine" "$SCRIPT" "debian|ubuntu|alpine"
+check_out "T19c5 openrc init in install_singbox_service" "$SCRIPT" "/etc/init.d/sing-box"
+check_out "T19c6 cron in install_traffic_watch" "$SCRIPT" "/etc/crontabs/root"
+
+echo "=== T20: one-click bootstrap (bare system) ==="
+# T20a: 从 README 里抠出一键启动命令，在裸环境（只有 apk，没有 curl/wget/bash）下跑通
+setup_run; clean_sys
+rm -rf "$T/bare" "$T/bare-sys"
+mkdir -p "$T/bare" "$T/bare-sys"
+cp -f /home/hatch/workspace/vx/tests/bin/apk "$T/bare/apk"
+cp -f /home/hatch/workspace/vx/tests/bin/curl "$T/bare/curl.orig"
+chmod +x "$T/bare/apk" 2>/dev/null || true
+rm -f "$T/bare/curl"
+for d in /usr/bin /bin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|bash|sh|apt-get|dnf|yum|systemctl) continue ;; esac
+    [ -e "$T/bare-sys/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/bare-sys/$b" 2>/dev/null || true
+  done
+done
+ln -sf /bin/sh "$T/bare/sh" 2>/dev/null || true
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo BOOTSTRAP-RAN-INSTALL-SCRIPT' > "$T/run/fake-install.sh"
+sed -n '/^```bash$/,/^```$/p' /home/hatch/workspace/vx/README.md | sed '1d;$d' > "$T/run/bootstrap.sh"
+env PATH="$T/bare:$T/bare-sys" TQ_TEST_ROOT="$T/run" \
+  sh "$T/run/bootstrap.sh" > "$T/run/boot20.out" 2>&1
+check_eq "T20a1 bootstrap exit 0" "$?" "0"
+check_out "T20a2 bootstrap installed curl+bash via apk" "$T/run/log" "apk add --no-cache curl bash"
+check "T20a3 apk provided bash" test -x "$T/bare/bash"
+check_out "T20a4 bootstrap ran the install script" "$T/run/boot20.out" "BOOTSTRAP-RAN-INSTALL-SCRIPT"
+check_out "T20a5 bootstrap downloaded install.sh" "$T/run/log" "curl -fsSL https://raw.githubusercontent.com/bestmiao/ss/main/install.sh"
+rm -f "$T/run/fake-install.sh"
+# T20b: 静态检查：README 里有一键启动命令（先装依赖再下脚本），且能在 sh 下跑
+check_out "T20b1 readme has bootstrap" /home/hatch/workspace/vx/README.md "apk add --no-cache curl bash"
+check_out "T20b2 readme has bash check" /home/hatch/workspace/vx/README.md "command -v bash"
+check_out "T20b3 readme downloads ss install.sh" /home/hatch/workspace/vx/README.md "bestmiao/ss/main/install.sh"
+check_no_out "T20b4 readme has no sudo" /home/hatch/workspace/vx/README.md "sudo"
+check "T20b5 bootstrap is valid sh" sh -n "$T/run/bootstrap.sh"
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"

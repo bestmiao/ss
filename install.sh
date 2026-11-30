@@ -19,6 +19,41 @@ is_ss_pass() {
   return 0
 }
 
+detect_init() {
+  if command -v systemctl >/dev/null 2>&1; then echo "systemd"; return 0; fi
+  if command -v rc-service >/dev/null 2>&1; then echo "openrc"; return 0; fi
+  echo "systemd"
+}
+INIT_SYS="${SS_INIT_SYS:-$(detect_init)}"
+
+detect_pkg() {
+  if command -v apt-get >/dev/null 2>&1; then echo "apt"; return 0; fi
+  if command -v apk >/dev/null 2>&1; then echo "apk"; return 0; fi
+  if command -v dnf >/dev/null 2>&1; then echo "dnf"; return 0; fi
+  if command -v yum >/dev/null 2>&1; then echo "yum"; return 0; fi
+  echo ""
+}
+PKG_MGR="${SS_PKG_MGR:-$(detect_pkg)}"
+
+pkg_install() {
+  case "$PKG_MGR" in
+    apt) export DEBIAN_FRONTEND=noninteractive; apt-get update -y && apt-get install -y "$@" ;;
+    apk) apk add --no-cache "$@" ;;
+    dnf) dnf install -y "$@" ;;
+    yum) yum install -y "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+svc_reload() { if [ "$INIT_SYS" = "openrc" ]; then return 0; fi; systemctl daemon-reload 2>/dev/null; }
+svc_restart() { if [ "$INIT_SYS" = "openrc" ]; then rc-service "$1" restart 2>/dev/null; else systemctl restart "$1" 2>/dev/null; fi; }
+svc_start() { if [ "$INIT_SYS" = "openrc" ]; then rc-service "$1" start 2>/dev/null; else systemctl start "$1" 2>/dev/null; fi; }
+svc_stop() { if [ "$INIT_SYS" = "openrc" ]; then rc-service "$1" stop 2>/dev/null; else systemctl stop "$1" 2>/dev/null; fi; }
+svc_is_active() { if [ "$INIT_SYS" = "openrc" ]; then rc-service "$1" status >/dev/null 2>&1; else systemctl is-active --quiet "$1" 2>/dev/null; fi; }
+svc_enable() { if [ "$INIT_SYS" = "openrc" ]; then rc-update add "$1" default 2>/dev/null; else systemctl enable "$1" >/dev/null 2>&1; fi; }
+svc_disable() { if [ "$INIT_SYS" = "openrc" ]; then rc-update del "$1" default 2>/dev/null; else systemctl disable "$1" >/dev/null 2>&1; fi; }
+svc_status() { if [ "$INIT_SYS" = "openrc" ]; then rc-service "$1" status 2>&1 | head -20 || true; else systemctl status "$1" --no-pager -l 2>&1 | head -20 || true; fi; }
+
 parse_bytes() {
   local s mult=1
   s="$(printf '%s' "$1" | tr -d ' \t\r\n')"
@@ -100,6 +135,11 @@ ask() {
 }
 
 gen_ss_pass() {
+  if [ -r /dev/urandom ]; then
+    local _h
+    _h="$(head -c 8 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)"
+    if [ -n "$_h" ]; then printf '%s' "$_h"; return 0; fi
+  fi
   printf '%s' "$(openssl rand -hex 8)"
 }
 
@@ -109,25 +149,47 @@ build_ss_link() {
   printf 'ss://%s@%s:%s' "$_b64" "$addr" "$port"
 }
 
+_port_is_own_singbox() {
+  local port="$1" _cur=""
+  [ -f /usr/local/etc/sing-box/config.json ] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  _cur="$(jq -r '.inbounds[0].listen_port // empty' /usr/local/etc/sing-box/config.json 2>/dev/null || true)"
+  [ "$_cur" = "$port" ]
+}
+
 check_port_free() {
-  local port="$1" what="$2" listeners=""
-  if ! command -v ss >/dev/null 2>&1; then
-    local hexport f _checked=0
-    hexport="$(printf '%04X' "$port")"
-    for f in /proc/net/tcp /proc/net/tcp6; do
-      [ -r "$f" ] || continue
-      _checked=1
-      if awk -v p=":$hexport" 'substr($2, length($2)-4) == p && $4 == "0A" {found=1} END {exit !found}' "$f"; then
-        die "端口 $port 已被占用"
-      fi
-    done
-    [ "$_checked" = 1 ] || warn "未找到 ss 且无法读取 /proc/net/tcp，端口 $port 冲突检查已跳过"
-    return 0
-  fi
-  listeners="$(ss -ltnpH "sport = :$port" 2>/dev/null || true)"
-  if [ -n "$listeners" ] && ! printf '%s' "$listeners" | grep -qi sing-box; then
+  local port="$1" what="$2" hexport f _checked=0 _busy=0 listeners="" _rc=0
+  hexport="$(printf '%04X' "$port")"
+  for f in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$f" ] || continue
+    _checked=1
+    if awk -v p=":$hexport" 'substr($2, length($2)-4) == p && $4 == "0A" {found=1} END {exit !found}' "$f"; then
+      _busy=1
+    fi
+  done
+  if [ "$_checked" = "1" ]; then
+    if [ "$_busy" = "0" ]; then return 0; fi
+    _port_is_own_singbox "$port" && return 0
     die "端口 $port 已被占用"
   fi
+  if command -v ss >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      listeners="$(timeout 5 ss -ltn "sport = :$port" 2>/dev/null)"; _rc=$?
+    else
+      listeners="$(ss -ltn "sport = :$port" 2>/dev/null)"; _rc=$?
+    fi
+    if [ "$_rc" = "124" ]; then
+      warn "端口检查超时（ss 无响应），跳过冲突检查"
+      return 0
+    fi
+    if [ -n "$listeners" ]; then
+      _port_is_own_singbox "$port" && return 0
+      die "端口 $port 已被占用"
+    fi
+    return 0
+  fi
+  warn "未找到 ss 且无法读取 /proc/net/tcp，端口 $port 冲突检查已跳过"
+  return 0
 }
 
 enable_bbr() {
@@ -164,7 +226,7 @@ GEOIP_JSON_URL="https://www.gstatic.com/ipranges/goog.json"
 write_tq_conf() {
   TQ_MODE="${TQ_MODE:-total}"; TQ_PERIOD="${TQ_PERIOD:-monthly}"; TQ_START="${TQ_START:-1}"
   TQ_LIMIT="${TQ_LIMIT:-block}"; TQ_QUOTA="${TQ_QUOTA:-0}"; TQ_RATE="${TQ_RATE:-128000}"
-  TQ_PORT="${TQ_PORT:-8388}"; TQ_IFACE="${TQ_IFACE:-}"; GOOGLE_WHITELIST="${GOOGLE_WHITELIST:-0}"
+  TQ_PORT="${TQ_PORT:-443}"; TQ_IFACE="${TQ_IFACE:-}"; GOOGLE_WHITELIST="${GOOGLE_WHITELIST:-0}"
   mkdir -p "$(dirname "$TQ_CONF")"
   {
     echo "TQ_MODE=$TQ_MODE"
@@ -274,6 +336,17 @@ show_info() {
   traffic_status
 }
 
+remove_traffic_timer() {
+  if [ "$INIT_SYS" = "openrc" ]; then
+    if [ -f /etc/crontabs/root ]; then
+      grep -v "traffic-watch run" /etc/crontabs/root > /etc/crontabs/root.tmp 2>/dev/null || true
+      mv /etc/crontabs/root.tmp /etc/crontabs/root 2>/dev/null || true
+    fi
+  else
+    systemctl disable --now traffic-watch.timer 2>/dev/null || true
+  fi
+}
+
 delete_node() {
   local config_file="/usr/local/etc/sing-box/config.json"
   [ -f "$config_file" ] || die "没有节点"
@@ -293,13 +366,13 @@ delete_node() {
     ufw --force delete allow "$_port/tcp" 2>/dev/null || true
     ufw --force delete allow "$_port/udp" 2>/dev/null || true
   fi
-  systemctl stop sing-box 2>/dev/null || true
-  systemctl disable sing-box 2>/dev/null || true
-  systemctl disable --now traffic-watch.timer 2>/dev/null || true
+  svc_stop sing-box || true
+  svc_disable sing-box || true
+  remove_traffic_timer
   local deleted="" f
   for f in "$config_file" "$TQ_CONF" "$TQ_STATE" "$TQ_WATCH" "$GEOSITE_SRS" "$GEOIP_SRS" \
     /etc/systemd/system/traffic-watch.service /etc/systemd/system/traffic-watch.timer \
-    /etc/systemd/system/sing-box.service \
+    /etc/systemd/system/sing-box.service /etc/init.d/sing-box \
     "$INFO_FILE"; do
     if [ -e "$f" ]; then rm -f "$f"; deleted="$deleted
 $f"; fi
@@ -308,7 +381,7 @@ $f"; fi
     [ -e "$f" ] && rm -f "$f" && deleted="$deleted
 $f"
   done
-  systemctl daemon-reload 2>/dev/null || true
+  svc_reload
   echo "已删除：$deleted"
   echo "sing-box 和 BBR 保留。"
 }
@@ -361,7 +434,7 @@ edit_node() {
     fi
   fi
   sing-box check -c "$config_file" || die "配置校验失败"
-  systemctl restart sing-box
+  svc_restart sing-box
   sleep 2
   refresh_ss_info_if_present
   [ -x "$TQ_WATCH" ] && "$TQ_WATCH" run 2>/dev/null || true
@@ -409,14 +482,14 @@ edit_traffic() {
   new_sig="$new_mode|$new_period|$new_start"
   TQ_MODE="$new_mode"; TQ_PERIOD="$new_period"; TQ_START="$new_start"
   TQ_LIMIT="$new_limit"; TQ_QUOTA="$new_quota"; TQ_RATE="$new_rate"
-  TQ_PORT="$(jq -r '.inbounds[0].listen_port' /usr/local/etc/sing-box/config.json 2>/dev/null || echo 8388)"
+  TQ_PORT="$(jq -r '.inbounds[0].listen_port' /usr/local/etc/sing-box/config.json 2>/dev/null || echo 443)"
   TQ_IFACE="${TQ_IFACE:-}"
   write_tq_conf
   if [ "$old_sig" != "$new_sig" ]; then
     if [ -f "$TQ_STATE" ]; then
       local tq_enf
       tq_enf="$(jq -r '.enforced // ""' "$TQ_STATE" 2>/dev/null || echo "")"
-      [ "$tq_enf" = "block" ] && systemctl start sing-box 2>/dev/null || true
+      [ "$tq_enf" = "block" ] && svc_start sing-box || true
       if [ "$tq_enf" = "throttle" ]; then [ -x "$TQ_WATCH" ] && "$TQ_WATCH" clear 2>/dev/null || true; fi
       rm -f "$TQ_STATE"
     fi
@@ -442,7 +515,7 @@ TQ_START=1
 TQ_LIMIT=block
 TQ_QUOTA=0
 TQ_RATE=128000
-TQ_PORT=8388
+TQ_PORT=443
 TQ_IFACE="${TQ_IFACE:-}"
 IN=0
 OUT=0
@@ -462,6 +535,9 @@ COUNTED=0
 NOW=0
 IFACE=""
 READ_OK=0
+w_svc_start() { if command -v systemctl >/dev/null 2>&1; then systemctl start sing-box 2>/dev/null; elif command -v rc-service >/dev/null 2>&1; then rc-service sing-box start 2>/dev/null; fi; }
+w_svc_stop() { if command -v systemctl >/dev/null 2>&1; then systemctl stop sing-box 2>/dev/null; elif command -v rc-service >/dev/null 2>&1; then rc-service sing-box stop 2>/dev/null; fi; }
+w_svc_is_active() { if command -v systemctl >/dev/null 2>&1; then systemctl is-active --quiet sing-box 2>/dev/null; elif command -v rc-service >/dev/null 2>&1; then rc-service sing-box status >/dev/null 2>&1; else return 1; fi; }
 fmt_bytes() {
   local b=$1
   if [ "$b" -lt 1024 ]; then printf '%s B' "$b"; return 0; fi
@@ -519,7 +595,7 @@ period_bounds() {
 }
 load_conf() {
   local env_iface="${TQ_IFACE:-}"
-  TQ_MODE=total; TQ_PERIOD=monthly; TQ_START=1; TQ_LIMIT=block; TQ_QUOTA=0; TQ_RATE=128000; TQ_PORT=8388; TQ_IFACE=""
+  TQ_MODE=total; TQ_PERIOD=monthly; TQ_START=1; TQ_LIMIT=block; TQ_QUOTA=0; TQ_RATE=128000; TQ_PORT=443; TQ_IFACE=""
   if [ -f "$TQ_CONF" ]; then
     . "$TQ_CONF"
   fi
@@ -530,7 +606,7 @@ load_conf() {
   [[ "$TQ_START" =~ ^[0-9]+$ ]] && [ "$TQ_START" -ge 1 ] && [ "$TQ_START" -le 28 ] || TQ_START=1
   [[ "$TQ_QUOTA" =~ ^[0-9]+$ ]] || TQ_QUOTA=0
   [[ "$TQ_RATE" =~ ^[0-9]+$ ]] || TQ_RATE=128000
-  [[ "$TQ_PORT" =~ ^[0-9]+$ ]] || TQ_PORT=8388
+  [[ "$TQ_PORT" =~ ^[0-9]+$ ]] || TQ_PORT=443
 }
 load_state() {
   IN=0; OUT=0; LAST_IN=0; LAST_OUT=0; P_START=0; P_END=0
@@ -640,7 +716,7 @@ run_watch() {
     return 0
   fi
   if [ "$S_MODE|$S_PERIOD|$S_START" != "$TQ_MODE|$TQ_PERIOD|$TQ_START" ] || [ "$P_END" -le "$NOW" ] || [ "$P_START" -eq 0 ] || [ "$S_SCOPE" != "host" ]; then
-    if [ "$ENFORCED" = "block" ]; then systemctl start sing-box 2>/dev/null || true; fi
+    if [ "$ENFORCED" = "block" ]; then w_svc_start || true; fi
     if [ "$ENFORCED" = "throttle" ]; then tc_clear; fi
     if [ "$S_SCOPE" != "host" ]; then cleanup_old_rules; fi
     IN=0; OUT=0; ENFORCED=""
@@ -657,11 +733,11 @@ run_watch() {
       if [ "$ENFORCED" != "throttle" ] || ! tc_present; then tc_apply; fi
       ENFORCED="throttle"
     else
-      if systemctl is-active --quiet sing-box 2>/dev/null; then systemctl stop sing-box 2>/dev/null || true; fi
+      if w_svc_is_active; then w_svc_stop || true; fi
       ENFORCED="block"
     fi
   else
-    if [ "$ENFORCED" = "block" ]; then systemctl start sing-box 2>/dev/null || true; fi
+    if [ "$ENFORCED" = "block" ]; then w_svc_start || true; fi
     if [ "$ENFORCED" = "throttle" ]; then tc_clear; fi
     ENFORCED=""
   fi
@@ -740,6 +816,17 @@ if [ "$0" = "${BASH_SOURCE[0]}" ]; then
 fi
 WATCHEOF
   chmod 700 "$TQ_WATCH"
+  if [ "$INIT_SYS" = "openrc" ]; then
+    mkdir -p /etc/crontabs
+    if ! grep -q "traffic-watch run" /etc/crontabs/root 2>/dev/null; then
+      echo "* * * * * /usr/local/bin/traffic-watch run" >> /etc/crontabs/root
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+      rc-service crond status >/dev/null 2>&1 || rc-service crond start 2>/dev/null || warn "crond 未运行，流量看守定时任务不会执行"
+      rc-update add crond default 2>/dev/null || true
+    fi
+    return 0
+  fi
   cat > /etc/systemd/system/traffic-watch.service <<'SVCEOF'
 [Unit]
 Description=流量看守
@@ -760,19 +847,37 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 TMREOF
-  systemctl daemon-reload 2>/dev/null || true
+  svc_reload
   systemctl enable --now traffic-watch.timer 2>/dev/null || true
 }
 
 cleanup_xray() {
-  systemctl stop xray 2>/dev/null || true
-  systemctl disable xray 2>/dev/null || true
-  rm -f /usr/local/bin/xray /etc/systemd/system/xray.service /etc/systemd/system/xray@.service 2>/dev/null || true
+  svc_stop xray || true
+  svc_disable xray || true
+  rm -f /usr/local/bin/xray /etc/systemd/system/xray.service /etc/systemd/system/xray@.service /etc/init.d/xray 2>/dev/null || true
   rm -rf /usr/local/etc/xray /usr/local/share/xray 2>/dev/null || true
-  systemctl daemon-reload 2>/dev/null || true
+  svc_reload
 }
 
 install_singbox_service() {
+  if [ "$INIT_SYS" = "openrc" ]; then
+    mkdir -p /etc/init.d
+    cat > /etc/init.d/sing-box <<'SVCEOF'
+#!/sbin/openrc-run
+name="sing-box"
+description="sing-box"
+command="/usr/local/bin/sing-box"
+command_args="run -c /usr/local/etc/sing-box/config.json"
+command_background=true
+pidfile="/run/sing-box.pid"
+depend() {
+  need net
+  after firewall
+}
+SVCEOF
+    chmod +x /etc/init.d/sing-box
+    return 0
+  fi
   cat > /etc/systemd/system/sing-box.service <<'SVCEOF'
 [Unit]
 Description=sing-box
@@ -784,7 +889,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 SVCEOF
-  systemctl daemon-reload 2>/dev/null || true
+  svc_reload
 }
 
 ensure_geosite() {
@@ -857,7 +962,7 @@ toggle_google() {
   if [ -f "$config_file" ]; then
     apply_whitelist "$config_file" "$new_state"
     sing-box check -c "$config_file" || die "配置校验失败"
-    systemctl restart sing-box
+    svc_restart sing-box
     refresh_ss_info_if_present
   fi
   if [ "$new_state" = "1" ]; then
@@ -915,7 +1020,7 @@ do_add() {
   else
     while [ -z "$ss_port" ] || ! is_port "$ss_port"; do
       [ -n "$ss_port" ] && warn "端口无效：$ss_port"
-      ss_port="$(ask "端口 [默认 8388]: " "8388")"
+      ss_port="$(ask "端口 [默认 443]: " "443")"
     done
   fi
   check_port_free "$ss_port" "sing-box"
@@ -928,6 +1033,7 @@ do_add() {
 
   ss_addr="${PUBLIC_IP:-}"
   if [ -z "$ss_addr" ]; then
+    info "正在获取公网 IP…"
     ss_addr="$(fetch_url https://api.ipify.org \
       || fetch_url https://ifconfig.me \
       || fetch_url https://icanhazip.com \
@@ -965,9 +1071,9 @@ do_add() {
     info "跳过。"
   fi
 
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y curl wget socat unzip jq ca-certificates gnupg openssl iproute2 iptables
+  local _deps="curl wget socat unzip jq ca-certificates gnupg openssl iproute2 iptables"
+  [ "$PKG_MGR" = "apk" ] && _deps="$_deps coreutils"
+  pkg_install $_deps || die "安装依赖失败：请先手动安装依赖再重试（Debian/Ubuntu：apt-get update && apt-get install -y $_deps；Alpine：apk add --no-cache $_deps）"
 
   cleanup_xray
 
@@ -1029,10 +1135,10 @@ do_add() {
   fi
 
   install_singbox_service
-  systemctl enable sing-box
-  systemctl restart sing-box
+  svc_enable sing-box
+  svc_restart sing-box
   sleep 2
-  systemctl status sing-box --no-pager -l | head -n 20 || true
+  svc_status sing-box || true
 
   TQ_PORT="$ss_port"
   write_tq_conf
@@ -1117,11 +1223,11 @@ update_script() {
 fetch_url() {
   local url="$1" out=""
   if command -v curl >/dev/null 2>&1; then
-    out="$(curl -4s --max-time 8 "$url" 2>/dev/null || true)"
+    out="$(curl -4s --max-time 5 "$url" 2>/dev/null || true)"
     [ -n "$out" ] && { printf '%s' "$out"; return 0; }
   fi
   if command -v wget >/dev/null 2>&1; then
-    out="$(wget -qO- --timeout=8 "$url" 2>/dev/null || true)"
+    out="$(wget -qO- --timeout=5 "$url" 2>/dev/null || true)"
     [ -n "$out" ] && { printf '%s' "$out"; return 0; }
   fi
   return 1
@@ -1145,11 +1251,12 @@ ensure_deps() {
   done
   [ -z "$missing" ] && return 0
   info "安装缺失依赖：$missing"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y || die "安装依赖失败：apt-get update 未通过（源可能坏了或没网），请先手动执行 apt-get update && apt-get install -y $missing 再重试"
-  apt-get install -y $missing || die "安装依赖失败：apt-get install 未通过（缺：$missing），请先手动执行 apt-get install -y $missing 再重试"
+  if [ -z "$PKG_MGR" ]; then
+    die "安装依赖失败：没找到包管理器（apt-get/apk/dnf/yum），请先手动安装 $missing 再重试"
+  fi
+  pkg_install $missing || die "安装依赖失败：包管理器安装未通过（缺：$missing），请先手动安装 $missing 再重试"
   for c in $missing; do
-    command -v "$c" >/dev/null 2>&1 || die "安装依赖失败：$c 仍未安装，请先手动执行 apt-get install -y $c 再重试"
+    command -v "$c" >/dev/null 2>&1 || die "安装依赖失败：$c 仍未安装，请先手动安装 $c 再重试"
   done
 }
 
@@ -1169,11 +1276,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ "$#" -gt 0 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
-  echo "用法：sudo ./install.sh"
+  echo "用法：./install.sh"
   echo "SS 一键安装：Shadowsocks 代理 + 整机流量统计"
   echo "动作：add view edit delete traffic-settings google update"
   echo "环境变量：PORT ENABLE_BBR ACTION PUBLIC_IP TQ_MODE TQ_PERIOD TQ_START TQ_LIMIT TQ_QUOTA TQ_RATE TQ_IFACE SS_PORT SS_PASS NO_SS"
-  echo "参数：--ss-port 端口（默认 8388） --ss-pass 密码（默认随机） --no-ss 跳过 SS"
+  echo "参数：--ss-port 端口（默认 443） --ss-pass 密码（默认随机） --no-ss 跳过 SS"
   exit 0
 fi
 if [ "$#" -gt 0 ] && [ "$1" = "--show-traffic" ]; then traffic_status; exit 0; fi
@@ -1181,9 +1288,10 @@ if [ "$#" -gt 0 ] && [ "$1" = "update" ] && [ -z "${ACTION:-}" ]; then ACTION="u
 
 if [ -f /etc/os-release ]; then
   . /etc/os-release
-  case "${ID:-}" in
-    debian|ubuntu) ;;
-    *) die "仅支持 Debian/Ubuntu，当前：${ID:-未知}" ;;
+  _os_id="${SS_OS_ID:-${ID:-}}"
+  case "$_os_id" in
+    debian|ubuntu|alpine) ;;
+    *) die "仅支持 Debian/Ubuntu/Alpine，当前：${_os_id:-未知}" ;;
   esac
 else
   die "无法识别系统"
