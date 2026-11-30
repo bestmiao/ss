@@ -878,6 +878,91 @@ check_out "T20b2 readme has bash check" /home/hatch/workspace/vx/README.md "comm
 check_out "T20b3 readme downloads ss install.sh" /home/hatch/workspace/vx/README.md "bestmiao/ss/main/install.sh"
 check_no_out "T20b4 readme has no sudo" /home/hatch/workspace/vx/README.md "sudo"
 check "T20b5 bootstrap is valid sh" sh -n "$T/run/bootstrap.sh"
+# T20c: 裸 Debian/Ubuntu（只有 apt-get，没有 curl/wget/bash），bootstrap 经 apt-get 一次装齐 curl+bash 后跑通
+setup_run; clean_sys
+rm -rf "$T/bare" "$T/bare-sys"
+mkdir -p "$T/bare" "$T/bare-sys"
+cp -f /home/hatch/workspace/vx/tests/bin/apt-get "$T/bare/apt-get"
+cp -f /home/hatch/workspace/vx/tests/bin/curl "$T/bare/curl.orig"
+chmod +x "$T/bare/apt-get" 2>/dev/null || true
+rm -f "$T/bare/curl"
+for d in /usr/bin /bin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|bash|sh|apt-get|dnf|yum|systemctl) continue ;; esac
+    [ -e "$T/bare-sys/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/bare-sys/$b" 2>/dev/null || true
+  done
+done
+ln -sf /bin/sh "$T/bare/sh" 2>/dev/null || true
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo BOOTSTRAP-RAN-INSTALL-SCRIPT' > "$T/run/fake-install.sh"
+sed -n '/^```bash$/,/^```$/p' /home/hatch/workspace/vx/README.md | sed '1d;$d' > "$T/run/bootstrap.sh"
+env PATH="$T/bare:$T/bare-sys" TQ_TEST_ROOT="$T/run" \
+  sh "$T/run/bootstrap.sh" > "$T/run/boot20c.out" 2>&1
+check_eq "T20c1 bootstrap exit 0" "$?" "0"
+check_out "T20c2 bootstrap installed curl+bash via apt-get" "$T/run/log" "apt-get install -y curl bash"
+check "T20c3 apt-get provided bash" test -x "$T/bare/bash"
+check_out "T20c4 bootstrap ran the install script" "$T/run/boot20c.out" "BOOTSTRAP-RAN-INSTALL-SCRIPT"
+check_out "T20c5 bootstrap downloaded install.sh" "$T/run/log" "curl -fsSL https://raw.githubusercontent.com/bestmiao/ss/main/install.sh"
+rm -f "$T/run/fake-install.sh"
+# T20d: 已有 curl+bash 的系统，bootstrap 不装依赖、直接下载运行
+setup_run; clean_sys
+rm -rf "$T/bare" "$T/bare-sys"
+mkdir -p "$T/bare" "$T/bare-sys"
+cp -f /home/hatch/workspace/vx/tests/bin/curl "$T/bare/curl"
+cp -f /home/hatch/workspace/vx/tests/bin/wget "$T/bare/wget"
+ln -sf /bin/bash "$T/bare/bash" 2>/dev/null || true
+ln -sf /bin/sh "$T/bare/sh" 2>/dev/null || true
+chmod +x "$T/bare/curl" "$T/bare/wget" 2>/dev/null || true
+for d in /usr/bin /bin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|bash|sh|apt-get|apk|dnf|yum|systemctl) continue ;; esac
+    [ -e "$T/bare-sys/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/bare-sys/$b" 2>/dev/null || true
+  done
+done
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo BOOTSTRAP-RAN-INSTALL-SCRIPT' > "$T/run/fake-install.sh"
+sed -n '/^```bash$/,/^```$/p' /home/hatch/workspace/vx/README.md | sed '1d;$d' > "$T/run/bootstrap.sh"
+env PATH="$T/bare:$T/bare-sys" TQ_TEST_ROOT="$T/run" \
+  sh "$T/run/bootstrap.sh" > "$T/run/boot20d.out" 2>&1
+check_eq "T20d1 bootstrap exit 0" "$?" "0"
+check_no_out "T20d2 bootstrap did not call a package manager" "$T/run/log" "apt-get install"
+check_no_out "T20d3 bootstrap did not call apk" "$T/run/log" "apk add"
+check_out "T20d4 bootstrap ran the install script" "$T/run/boot20d.out" "BOOTSTRAP-RAN-INSTALL-SCRIPT"
+rm -f "$T/run/fake-install.sh"
+# T20e: 安装脚本失败时 bootstrap 透传退出码（不像旧版那样被末尾 rm -f 盖成 0）
+setup_run; clean_sys
+rm -rf "$T/bare" "$T/bare-sys"
+mkdir -p "$T/bare" "$T/bare-sys"
+cp -f /home/hatch/workspace/vx/tests/bin/curl "$T/bare/curl"
+ln -sf /bin/bash "$T/bare/bash" 2>/dev/null || true
+ln -sf /bin/sh "$T/bare/sh" 2>/dev/null || true
+chmod +x "$T/bare/curl" 2>/dev/null || true
+for d in /usr/bin /bin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|bash|sh|apt-get|apk|dnf|yum|systemctl) continue ;; esac
+    [ -e "$T/bare-sys/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/bare-sys/$b" 2>/dev/null || true
+  done
+done
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo FAILING-INSTALL' 'exit 3' > "$T/run/fake-install.sh"
+sed -n '/^```bash$/,/^```$/p' /home/hatch/workspace/vx/README.md | sed '1d;$d' > "$T/run/bootstrap.sh"
+env PATH="$T/bare:$T/bare-sys" TQ_TEST_ROOT="$T/run" \
+  sh "$T/run/bootstrap.sh" > "$T/run/boot20e.out" 2>&1
+check_eq "T20e1 bootstrap propagates install exit 3" "$?" "3"
+check_out "T20e2 failing install ran" "$T/run/boot20e.out" "FAILING-INSTALL"
+rm -f "$T/run/fake-install.sh"
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"

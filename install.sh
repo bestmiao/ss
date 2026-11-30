@@ -158,7 +158,7 @@ _port_is_own_singbox() {
 }
 
 check_port_free() {
-  local port="$1" what="$2" hexport f _checked=0 _busy=0 listeners="" _rc=0
+  local port="$1" hexport f _checked=0 _busy=0 listeners="" _rc=0
   hexport="$(printf '%04X' "$port")"
   for f in /proc/net/tcp /proc/net/tcp6; do
     [ -r "$f" ] || continue
@@ -243,6 +243,14 @@ write_tq_conf() {
   chmod 600 "$TQ_CONF"
 }
 
+load_tq_conf() {
+  TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
+  [ -f "$TQ_CONF" ] && . "$TQ_CONF"
+  TQ_MODE="${TQ_MODE:-total}"; TQ_PERIOD="${TQ_PERIOD:-monthly}"; TQ_START="${TQ_START:-1}"
+  TQ_LIMIT="${TQ_LIMIT:-block}"; TQ_QUOTA="${TQ_QUOTA:-0}"; TQ_RATE="${TQ_RATE:-128000}"
+  GOOGLE_WHITELIST="${GOOGLE_WHITELIST:-0}"
+}
+
 traffic_status() {
   if [ -x "$TQ_WATCH" ]; then
     "$TQ_WATCH" status
@@ -253,15 +261,8 @@ traffic_status() {
 
 write_ss_outputs() {
   local ss_addr="$1" ss_port="$2" ss_pass="$3" ss_link="$4"
-  local c_mode c_period c_start c_limit c_quota c_rate c_gw
-  c_mode=total; c_period=monthly; c_start=1; c_limit=block; c_quota=0; c_rate=128000; c_gw=0
-  if [ -f "$TQ_CONF" ]; then
-    TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
-    . "$TQ_CONF"
-    c_mode="${TQ_MODE:-total}"; c_period="${TQ_PERIOD:-monthly}"; c_start="${TQ_START:-1}"
-    c_limit="${TQ_LIMIT:-block}"; c_quota="${TQ_QUOTA:-0}"; c_rate="${TQ_RATE:-128000}"
-    c_gw="${GOOGLE_WHITELIST:-0}"
-  fi
+  load_tq_conf
+  local c_mode="$TQ_MODE" c_period="$TQ_PERIOD" c_start="$TQ_START" c_limit="$TQ_LIMIT" c_quota="$TQ_QUOTA" c_rate="$TQ_RATE" c_gw="$GOOGLE_WHITELIST"
   {
     echo "协议：ss"
     echo "地址：$ss_addr"
@@ -404,7 +405,7 @@ edit_node() {
     new_port="$(ask "新端口 [$cur_port]: " "$cur_port")"
   fi
   is_port "$new_port" || die "端口无效：$new_port"
-  if [ "$new_port" != "$cur_port" ]; then check_port_free "$new_port" "sing-box"; fi
+  if [ "$new_port" != "$cur_port" ]; then check_port_free "$new_port"; fi
   new_pass="${SS_PASS:-}"
   if [ -z "$new_pass" ]; then
     new_pass="$(ask "新密码 [回车保持原密码]: " "")"
@@ -425,10 +426,7 @@ edit_node() {
       ufw allow "$new_port/udp" || warn "放行 $new_port/udp 失败"
     fi
     if [ -f "$TQ_CONF" ]; then
-      TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
-      . "$TQ_CONF"
-      TQ_MODE="${TQ_MODE:-total}"; TQ_PERIOD="${TQ_PERIOD:-monthly}"; TQ_START="${TQ_START:-1}"
-      TQ_LIMIT="${TQ_LIMIT:-block}"; TQ_QUOTA="${TQ_QUOTA:-0}"; TQ_RATE="${TQ_RATE:-128000}"
+      load_tq_conf
       TQ_PORT="$new_port"
       write_tq_conf
     fi
@@ -443,14 +441,8 @@ edit_node() {
 }
 
 edit_traffic() {
-  local cur_mode cur_period cur_start cur_limit cur_quota cur_rate
-  cur_mode=total; cur_period=monthly; cur_start=1; cur_limit=block; cur_quota=0; cur_rate=128000
-  if [ -f "$TQ_CONF" ]; then
-    TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
-    . "$TQ_CONF"
-    cur_mode="${TQ_MODE:-total}"; cur_period="${TQ_PERIOD:-monthly}"; cur_start="${TQ_START:-1}"
-    cur_limit="${TQ_LIMIT:-block}"; cur_quota="${TQ_QUOTA:-0}"; cur_rate="${TQ_RATE:-128000}"
-  fi
+  load_tq_conf
+  local cur_mode="$TQ_MODE" cur_period="$TQ_PERIOD" cur_start="$TQ_START" cur_limit="$TQ_LIMIT" cur_quota="$TQ_QUOTA" cur_rate="$TQ_RATE"
   echo ""
   echo "统计：$(tq_mode_label "$cur_mode")"
   echo "周期：$(tq_period_label "$cur_period")"
@@ -613,18 +605,10 @@ load_state() {
   S_MODE=""; S_PERIOD=""; S_START=0; S_PORT=0; S_SCOPE=""; ENFORCED=""
   [ -f "$TQ_STATE" ] || return 0
   command -v jq >/dev/null 2>&1 || return 0
-  IN=$(jq -r '.in // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  OUT=$(jq -r '.out // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  LAST_IN=$(jq -r '.last_in // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  LAST_OUT=$(jq -r '.last_out // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  P_START=$(jq -r '.period_start // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  P_END=$(jq -r '.period_end // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  S_MODE=$(jq -r '.mode // ""' "$TQ_STATE" 2>/dev/null || echo "")
-  S_PERIOD=$(jq -r '.period // ""' "$TQ_STATE" 2>/dev/null || echo "")
-  S_START=$(jq -r '.start_day // 0' "$TQ_STATE" 2>/dev/null || echo "")
-  S_PORT=$(jq -r '.port // 0' "$TQ_STATE" 2>/dev/null || echo 0)
-  S_SCOPE=$(jq -r '.scope // ""' "$TQ_STATE" 2>/dev/null || echo "")
-  ENFORCED=$(jq -r '.enforced // ""' "$TQ_STATE" 2>/dev/null || echo "")
+  local _j
+  _j="$(jq -r '[.in // 0, .out // 0, .last_in // 0, .last_out // 0, .period_start // 0, .period_end // 0, .mode // "", .period // "", .start_day // 0, .port // 0, .scope // "", .enforced // ""] | join("|")' "$TQ_STATE" 2>/dev/null || true)"
+  [ -n "$_j" ] || return 0
+  IFS='|' read -r IN OUT LAST_IN LAST_OUT P_START P_END S_MODE S_PERIOD S_START S_PORT S_SCOPE ENFORCED <<< "$_j"
   [[ "$IN" =~ ^[0-9]+$ ]] || IN=0
   [[ "$OUT" =~ ^[0-9]+$ ]] || OUT=0
   [[ "$LAST_IN" =~ ^[0-9]+$ ]] || LAST_IN=0
@@ -668,6 +652,7 @@ read_counters() {
   CUR_IN=$rx; CUR_OUT=$tx; READ_OK=1
 }
 detect_if() {
+  [ -n "$IFACE" ] && return 0
   if [ -n "$TQ_IFACE" ] && [ -d "$TQ_SYSFS_ROOT/$TQ_IFACE/statistics" ]; then IFACE="$TQ_IFACE"; return 0; fi
   IFACE=$(ip -o route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i == "dev") {print $(i+1); exit}}')
   [ -z "$IFACE" ] && IFACE=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
@@ -953,10 +938,7 @@ toggle_google() {
     ensure_geosite
     ensure_geoip
   fi
-  if [ -f "$TQ_CONF" ]; then
-    TQ_MODE=""; TQ_PERIOD=""; TQ_START=""; TQ_LIMIT=""; TQ_QUOTA=""; TQ_RATE=""; TQ_IFACE=""; GOOGLE_WHITELIST=""
-    . "$TQ_CONF"
-  fi
+  load_tq_conf
   GOOGLE_WHITELIST="$new_state"
   write_tq_conf
   if [ -f "$config_file" ]; then
@@ -994,15 +976,8 @@ do_add() {
     _gw="$(grep '^GOOGLE_WHITELIST=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_gw" ] && GOOGLE_WHITELIST="$_gw"
   fi
   if [ -f "$TQ_CONF" ] && [ -f /usr/local/etc/sing-box/config.json ]; then
-    local _v
-    _v="$(grep '^TQ_MODE=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_MODE="$_v"
-    _v="$(grep '^TQ_PERIOD=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_PERIOD="$_v"
-    _v="$(grep '^TQ_START=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_START="$_v"
-    _v="$(grep '^TQ_LIMIT=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_LIMIT="$_v"
-    _v="$(grep '^TQ_QUOTA=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_QUOTA="$_v"
-    _v="$(grep '^TQ_RATE=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && TQ_RATE="$_v"
-    _v="$(grep '^GOOGLE_WHITELIST=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; [ -n "$_v" ] && GOOGLE_WHITELIST="$_v"
-    _v="$(grep '^TQ_IFACE=' "$TQ_CONF" 2>/dev/null | cut -d= -f2 || true)"; TQ_IFACE="$_v"
+    TQ_IFACE=""
+    . "$TQ_CONF"
   fi
 
   if [ -f /usr/local/etc/sing-box/config.json ] && [ "$INTERACTIVE" = 1 ]; then
@@ -1023,7 +998,7 @@ do_add() {
       ss_port="$(ask "端口 [默认 443]: " "443")"
     done
   fi
-  check_port_free "$ss_port" "sing-box"
+  check_port_free "$ss_port"
 
   ss_pass="${SS_PASS:-}"
   if [ -z "$ss_pass" ]; then

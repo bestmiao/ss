@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 echo "apt-get $*" >> "$TQ_TEST_ROOT/log"
 if [ "$1" = "install" ]; then
   _d="$(dirname "$0")"
@@ -16,7 +16,7 @@ if [ "$1" = "install" ]; then
           chmod +x "$_d/wget" 2>/dev/null || true
         fi
         ;;
-      jq|openssl)
+      jq|openssl|bash)
         if [ ! -x "$_d/$p" ]; then
           for _sys in /usr/bin /bin /usr/local/bin; do
             if [ -x "$_sys/$p" ]; then ln -sf "$_sys/$p" "$_d/$p" 2>/dev/null || true; break; fi
