@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+if [ "$1" = "status" ]; then
+  echo "Status: active"
+  exit 0
+fi
+echo "ufw $*" >> "$TQ_TEST_ROOT/ufw.log"
+exit 0

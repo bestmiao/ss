@@ -20,6 +20,10 @@ case "$url" in
     mkdir -p "$(dirname "$out")"
     printf '#!/usr/bin/env sh\nexit 0\n' > "$out"
     ;;
+  *geosite-google.srs*)
+    mkdir -p "$(dirname "$out")"
+    printf 'SRS\x01FAKE-GEOSITE-GOOGLE' > "$out"
+    ;;
   *api.ipify.org*)
     printf '198.51.100.20'
     ;;

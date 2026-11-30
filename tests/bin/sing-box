@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+echo "sing-box $*" >> "$TQ_TEST_ROOT/log"
+case "$1" in
+  version) echo "sing-box version 1.14.6 (go1.25.0 linux/amd64)" ;;
+  check)
+    cfg=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-c" ]; then cfg="$a"; break; fi
+      prev="$a"
+    done
+    if [ -n "$cfg" ]; then
+      jq -e . "$cfg" >/dev/null 2>&1 || exit 1
+      jq -e '.inbounds[0].type == "socks"' "$cfg" >/dev/null 2>&1 || exit 1
+      jq -e '.inbounds[0].users[0].username != null and .inbounds[0].users[0].password != null' "$cfg" >/dev/null 2>&1 || exit 1
+      for p in $(jq -r '.route.rule_set[]? | select(.type=="local") | .path' "$cfg" 2>/dev/null); do
+        [ -f "$p" ] || exit 1
+      done
+      exit 0
+    fi
+    exit 1
+    ;;
+  *) exit 0 ;;
+esac
