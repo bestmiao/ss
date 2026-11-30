@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+echo "wget $*" >> "$TQ_TEST_ROOT/log"
+url="" out="" prev=""
+for a in "$@"; do
+  if [ "$prev" = "-O" ]; then out="$a"; prev=""; continue; fi
+  case "$a" in
+    -O) prev="-O" ;;
+    http*|https*) url="$a" ;;
+  esac
+done
+case "$url" in
+  *api.ipify.org*|*ifconfig.me*|*icanhazip.com*)
+    if [ -f "$TQ_TEST_ROOT/fake-wget-fail" ]; then exit 1; fi
+    printf '198.51.100.20'
+    ;;
+  *bestmiao/s5/main/install.sh*)
+    if [ -f "$TQ_TEST_ROOT/fake-wget-install-fail" ]; then exit 1; fi
+    mkdir -p "$(dirname "$out")"
+    if [ -f "$TQ_TEST_ROOT/fake-install.sh" ]; then
+      cp "$TQ_TEST_ROOT/fake-install.sh" "$out"
+    else
+      : > "$out"
+    fi
+    ;;
+  *)
+    [ -n "$out" ] && : > "$out"
+    ;;
+esac
+exit 0

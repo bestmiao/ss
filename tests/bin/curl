@@ -36,6 +36,7 @@ case "$url" in
     fi
     ;;
   *api.ipify.org*)
+    if [ -f "$TQ_TEST_ROOT/fake-ip-fail" ]; then exit 1; fi
     printf '198.51.100.20'
     ;;
   *)

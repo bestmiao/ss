@@ -525,6 +525,96 @@ check_out "T14f2 menu shows exit 8" "$T/run/menu14f.out" "8) 退出脚本"
 check_out "T14f3 menu update already-latest" "$T/run/menu14f.out" "脚本已是最新"
 check_out "T14f4 backup is fake new" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
 
+echo "=== T15: deps at startup + wget fallback + manual IP ==="
+# T15a: clean env — no curl/wget/jq/openssl; startup installs them, backup saved, add works
+rm -rf "$T/bin-clean" "$T/sysbin"
+mkdir -p "$T/bin-clean" "$T/sysbin"
+cp -f /home/hatch/workspace/vx/tests/bin/* "$T/bin-clean/"
+rm -f "$T/bin-clean/curl" "$T/bin-clean/wget"
+chmod +x "$T/bin-clean/"* 2>/dev/null || true
+for d in /usr/bin /bin /usr/local/bin /usr/sbin /sbin; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b="$(basename "$f")"
+    case "$b" in curl|wget|jq|openssl) continue ;; esac
+    [ -e "$T/sysbin/$b" ] && continue
+    [ -f "$f" ] || continue
+    ln -sf "$f" "$T/sysbin/$b" 2>/dev/null || true
+  done
+done
+setup_run; clean_sys
+rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
+env PATH="$T/bin-clean:$T/sysbin" TQ_TEST_ROOT="$T/run" TQ_SYSFS_ROOT="$T/run/sysfs" TQ_IFACE=eth0 \
+  HOME="$T/home" LC_ALL=C TZ=UTC S5_BIN="$T/s5bin/s5" S5_BACKUP="$T/s5bin/s5-install.sh" \
+  ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add15a.out" 2>&1
+check_eq "T15a1 clean-env add exit 0" "$?" "0"
+check_out "T15a2 startup installed curl wget jq openssl" "$T/run/log" "apt-get install -y curl wget jq openssl"
+check_out "T15a3 backup has fake content" "$T/s5bin/s5-install.sh" "FAKE-NEW-S5-SCRIPT"
+check_out "T15a4 info addr" "$INFO" "地址：198.51.100.20"
+check "T15a5 config valid json" jq -e . "$SCONF"
+check_no_out "T15a6 no curl-not-found" "$T/run/add15a.out" "curl: command not found"
+check_no_out "T15a7 no jq-not-found" "$T/run/add15a.out" "jq: command not found"
+rm -f "$T/run/fake-install.sh"
+# T15b: curl fails on IP services — wget fallback
+setup_run; clean_sys
+rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
+: > "$T/run/log"
+touch "$T/run/fake-ip-fail"
+env ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  PUBLIC_IP= ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add15b.out" 2>&1
+check_eq "T15b1 wget-fallback add exit 0" "$?" "0"
+check_out "T15b2 info addr via wget" "$INFO" "地址：198.51.100.20"
+check_out "T15b3 wget called for ipify" "$T/run/log" "wget -qO- --timeout=8 https://api.ipify.org"
+rm -f "$T/run/fake-ip-fail"
+# T15c: static checks
+check_out "T15c1 backup warn both missing" "$SCRIPT" "保存 s5 备份失败（curl 和 wget 都没装）"
+check_out "T15c2 backup warn github" "$SCRIPT" "保存 s5 备份失败（GitHub 连不上）"
+check_out "T15c3 backup warn verify" "$SCRIPT" "保存 s5 备份失败（下载的脚本校验未通过）"
+check_out "T15c4 download_file defined" "$SCRIPT" "download_file()"
+check_out "T15c5 fetch_url defined" "$SCRIPT" "fetch_url()"
+check_out "T15c6 ensure_deps defined" "$SCRIPT" "ensure_deps()"
+check_out "T15c7 manual IP prompt" "$SCRIPT" "公网 IP（回车跳过）"
+check_no_out "T15c8 no later-install warning" "$SCRIPT" "稍后安装"
+check_no_out "T15c9 no bare curl ip fetch" "$SCRIPT" "curl -4s --max-time 8 https://api.ipify.org"
+# T15d: all IP services fail, stdin not a tty — add still succeeds, warns, empty addr
+setup_run; clean_sys
+rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
+: > "$T/run/log"
+touch "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
+env ACTION=add SOCKS5_PORT=1080 SOCKS5_USER=testuser SOCKS5_PASS=testpass123 \
+  PUBLIC_IP= ENABLE_BBR=0 TQ_QUOTA=0 \
+  bash "$SCRIPT" < /dev/null > "$T/run/add15d.out" 2>&1
+check_eq "T15d1 all-ip-fail add exit 0" "$?" "0"
+check "T15d2 config valid json" jq -e . "$SCONF"
+check_out "T15d3 warns cannot auto-get IP" "$T/run/add15d.out" "无法自动获取公网 IP"
+check_out "T15d4 warns empty IP" "$T/run/add15d.out" "公网 IP 为空"
+check "T15d5 info exists" test -f "$INFO"
+rm -f "$T/run/fake-ip-fail" "$T/run/fake-wget-fail"
+# T15e: curl fails for install.sh — wget retries, backup saved
+setup_run; clean_sys
+add_node 1080 testuser testpass123
+rm -f "$T/s5bin/s5-install.sh"
+: > "$T/run/log"
+printf '%s\n' '#!/usr/bin/env bash' 'echo FAKE-NEW-S5-SCRIPT' > "$T/run/fake-install.sh"
+touch "$T/run/fake-install-fail"
+env ACTION=view bash "$SCRIPT" < /dev/null > "$T/run/view15e.out" 2>&1
+check_out "T15e1 backup has fake content via wget" "$S5_BACKUP" "FAKE-NEW-S5-SCRIPT"
+check_out "T15e2 wget called for install.sh" "$T/run/log" "wget -q https://raw.githubusercontent.com/bestmiao/s5/main/install.sh"
+rm -f "$T/run/fake-install-fail" "$T/run/fake-install.sh"
+# T15f: curl and wget both fail for install.sh — warns GitHub unreachable, continues
+setup_run; clean_sys
+rm -f "$T/s5bin/s5" "$T/s5bin/s5-install.sh"
+: > "$T/run/log"
+touch "$T/run/fake-install-fail" "$T/run/fake-wget-install-fail"
+env ACTION=view bash "$SCRIPT" < /dev/null > "$T/run/view15f.out" 2>&1
+check_out "T15f1 warns github unreachable" "$T/run/view15f.out" "GitHub 连不上"
+rm -f "$T/run/fake-install-fail" "$T/run/fake-wget-install-fail"
+
 echo ""
 echo "PASS=$PASS FAIL=$FAIL TOTAL=$((PASS+FAIL))"
 [ "$FAIL" = "0" ] || exit 1

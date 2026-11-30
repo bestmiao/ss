@@ -237,7 +237,7 @@ refresh_socks5_info_if_present() {
   socks5_addr="$(grep '^地址：' "$INFO_FILE" 2>/dev/null | awk -F'：' '{print $NF}' | tr -d ' \r\n' || true)"
   [ -z "$socks5_addr" ] && socks5_addr="${PUBLIC_IP:-}"
   if [ -z "$socks5_addr" ]; then
-    socks5_addr="$(curl -4s --max-time 8 https://api.ipify.org || echo "")"
+    socks5_addr="$(fetch_url https://api.ipify.org || echo "")"
     socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
   fi
   [ -n "$socks5_addr" ] || return 0
@@ -918,13 +918,22 @@ do_add() {
 
   socks5_addr="${PUBLIC_IP:-}"
   if [ -z "$socks5_addr" ]; then
-    socks5_addr="$(curl -4s --max-time 8 https://api.ipify.org \
-      || curl -4s --max-time 8 https://ifconfig.me \
-      || curl -4s --max-time 8 https://icanhazip.com \
+    socks5_addr="$(fetch_url https://api.ipify.org \
+      || fetch_url https://ifconfig.me \
+      || fetch_url https://icanhazip.com \
       || echo "")"
     socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
   fi
-  [ -n "$socks5_addr" ] || die "无法获取公网 IP（可用 PUBLIC_IP 指定）"
+  if [ -z "$socks5_addr" ]; then
+    warn "无法自动获取公网 IP（三个查询地址都失败），可手动输入，留空就继续（链接里地址为空，节点本身不受影响）"
+    if [ -t 0 ]; then
+      read -rp "公网 IP（回车跳过）: " socks5_addr || socks5_addr=""
+      socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
+    fi
+  fi
+  if [ -z "$socks5_addr" ]; then
+    warn "公网 IP 为空：链接里的地址为空，节点已照常安装；想补地址可用 PUBLIC_IP=你的IP 再跑一次添加，或直接改 $INFO_FILE 里的地址"
+  fi
 
   ENABLE_BBR="${ENABLE_BBR:-1}"
   case "$ENABLE_BBR" in
@@ -1059,10 +1068,14 @@ EOF
   fi
   local _s5_tmp
   _s5_tmp="$(mktemp)"
-  if curl -fsSL "$S5_URL" -o "$_s5_tmp" 2>/dev/null && bash -n "$_s5_tmp" 2>/dev/null; then
-    cp "$_s5_tmp" "$S5_BACKUP" 2>/dev/null || warn "保存 s5 备份失败"
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    warn "保存 s5 备份失败（curl 和 wget 都没装），s5 离线时无法用备份打开菜单"
+  elif ! download_file "$S5_URL" "$_s5_tmp"; then
+    warn "保存 s5 备份失败（GitHub 连不上），s5 离线时无法用备份打开菜单"
+  elif ! bash -n "$_s5_tmp" 2>/dev/null; then
+    warn "保存 s5 备份失败（下载的脚本校验未通过），s5 离线时无法用备份打开菜单"
   else
-    warn "保存 s5 备份失败（GitHub 连不上或脚本校验未通过），s5 离线时无法用备份打开菜单"
+    cp "$_s5_tmp" "$S5_BACKUP" 2>/dev/null || warn "保存 s5 备份失败（写入备份文件失败）"
   fi
   rm -f "$_s5_tmp"
 }
@@ -1088,6 +1101,45 @@ update_script() {
   rm -f "$_upd_tmp"
   install_s5_shortcut nodownload
   info "脚本已更新到最新，节点配置未变"
+}
+
+fetch_url() {
+  local url="$1" out=""
+  if command -v curl >/dev/null 2>&1; then
+    out="$(curl -4s --max-time 8 "$url" 2>/dev/null || true)"
+    [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    out="$(wget -qO- --timeout=8 "$url" 2>/dev/null || true)"
+    [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  fi
+  return 1
+}
+
+download_file() {
+  local url="$1" out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$out" 2>/dev/null && return 0
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -q "$url" -O "$out" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+ensure_deps() {
+  local missing="" c
+  for c in curl wget jq openssl; do
+    command -v "$c" >/dev/null 2>&1 || missing="${missing:+$missing }$c"
+  done
+  [ -z "$missing" ] && return 0
+  info "安装缺失依赖：$missing"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y || die "安装依赖失败：apt-get update 未通过（源可能坏了或没网），请先手动执行 apt-get update && apt-get install -y $missing 再重试"
+  apt-get install -y $missing || die "安装依赖失败：apt-get install 未通过（缺：$missing），请先手动执行 apt-get install -y $missing 再重试"
+  for c in $missing; do
+    command -v "$c" >/dev/null 2>&1 || die "安装依赖失败：$c 仍未安装，请先手动执行 apt-get install -y $c 再重试"
+  done
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -1127,9 +1179,7 @@ if [ -f /etc/os-release ]; then
 else
   die "无法识别系统"
 fi
-for cmd in curl jq openssl; do
-  command -v "$cmd" >/dev/null 2>&1 || warn "$cmd 未安装，稍后安装"
-done
+ensure_deps
 
 S5_URL="${S5_URL:-https://raw.githubusercontent.com/bestmiao/s5/main/install.sh}"
 S5_BIN="${S5_BIN:-/usr/local/bin/s5}"
