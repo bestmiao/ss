@@ -10,11 +10,11 @@ trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
-is_ss_pass() {
+is_socks5_cred() {
   local v="$1"
   [ -n "$v" ] || return 1
   case "$v" in
-    *[[:space:]]*) return 1 ;;
+    *:*|*@*|*/*|*\?*|*#*|*[[:space:]]*) return 1 ;;
   esac
   return 0
 }
@@ -99,15 +99,17 @@ ask() {
   printf '%s' "${ans:-$default}"
 }
 
-gen_ss_pass() {
+gen_socks5_user() {
+  printf '%s' "$(openssl rand -hex 4)"
+}
+
+gen_socks5_pass() {
   printf '%s' "$(openssl rand -hex 8)"
 }
 
-build_ss_link() {
-  local password="$1" addr="$2" port="$3"
-  local userinfo
-  userinfo="$(printf '%s' "aes-128-gcm:$password" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
-  printf 'ss://%s@%s:%s' "$userinfo" "$addr" "$port"
+build_socks5_link() {
+  local user="$1" password="$2" addr="$3" port="$4"
+  printf 'socks5://%s:%s@%s:%s' "$user" "$password" "$addr" "$port"
 }
 
 check_port_free() {
@@ -152,7 +154,7 @@ SYSCTL
   fi
 }
 
-INFO_FILE="/root/ss-info.txt"
+INFO_FILE="/root/socks5-info.txt"
 TQ_CONF="/usr/local/etc/sing-box/traffic.conf"
 TQ_STATE="/usr/local/etc/sing-box/traffic.json"
 TQ_WATCH="/usr/local/bin/traffic-watch"
@@ -165,7 +167,7 @@ GEOIP_JSON_URL="https://www.gstatic.com/ipranges/goog.json"
 write_tq_conf() {
   TQ_MODE="${TQ_MODE:-total}"; TQ_PERIOD="${TQ_PERIOD:-monthly}"; TQ_START="${TQ_START:-1}"
   TQ_LIMIT="${TQ_LIMIT:-block}"; TQ_QUOTA="${TQ_QUOTA:-0}"; TQ_RATE="${TQ_RATE:-128000}"
-  TQ_PORT="${TQ_PORT:-8388}"; TQ_IFACE="${TQ_IFACE:-}"; GOOGLE_WHITELIST="${GOOGLE_WHITELIST:-0}"
+  TQ_PORT="${TQ_PORT:-1080}"; TQ_IFACE="${TQ_IFACE:-}"; GOOGLE_WHITELIST="${GOOGLE_WHITELIST:-0}"
   mkdir -p "$(dirname "$TQ_CONF")"
   {
     echo "TQ_MODE=$TQ_MODE"
@@ -190,8 +192,8 @@ traffic_status() {
   fi
 }
 
-write_ss_outputs() {
-  local ss_addr="$1" ss_port="$2" ss_pass="$3" ss_link="$4"
+write_socks5_outputs() {
+  local socks5_addr="$1" socks5_port="$2" socks5_user="$3" socks5_pass="$4" socks5_link="$5"
   local c_mode c_period c_start c_limit c_quota c_rate c_gw
   c_mode=total; c_period=monthly; c_start=1; c_limit=block; c_quota=0; c_rate=128000; c_gw=0
   if [ -f "$TQ_CONF" ]; then
@@ -202,11 +204,11 @@ write_ss_outputs() {
     c_gw="${GOOGLE_WHITELIST:-0}"
   fi
   {
-    echo "协议：ss"
-    echo "地址：$ss_addr"
-    echo "端口：$ss_port"
-    echo "加密：aes-128-gcm"
-    echo "密码：$ss_pass"
+    echo "协议：socks5"
+    echo "地址：$socks5_addr"
+    echo "端口：$socks5_port"
+    echo "用户名：$socks5_user"
+    echo "密码：$socks5_pass"
     echo "谷歌服务：$([ "$c_gw" = "1" ] && echo 开 || echo 关)"
     echo "统计：$(tq_mode_label "$c_mode")"
     echo "范围：整机"
@@ -217,30 +219,32 @@ write_ss_outputs() {
     if [ "$c_rate" = "0" ]; then echo "限速：不限速"; else echo "限速：$(fmt_bytes "$c_rate")/s"; fi
     echo "流量文件：$TQ_STATE"
     echo "链接："
-    echo "$ss_link"
+    echo "$socks5_link"
   } > "$INFO_FILE"
   chmod 600 "$INFO_FILE"
 }
 
-refresh_ss_info_if_present() {
+refresh_socks5_info_if_present() {
   local config_file="/usr/local/etc/sing-box/config.json"
   [ -f "$config_file" ] || return 0
   [ -f "$INFO_FILE" ] || return 0
   command -v jq >/dev/null 2>&1 || return 0
-  local ss_port ss_pass ss_addr ss_link
-  ss_port="$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null || true)"
-  [ -n "$ss_port" ] || return 0
-  ss_pass="$(jq -r '.inbounds[0].password // empty' "$config_file" 2>/dev/null || true)"
-  [ -n "$ss_pass" ] || return 0
-  ss_addr="$(grep '^地址：' "$INFO_FILE" 2>/dev/null | awk -F'：' '{print $NF}' | tr -d ' \r\n' || true)"
-  [ -z "$ss_addr" ] && ss_addr="${PUBLIC_IP:-}"
-  if [ -z "$ss_addr" ]; then
-    ss_addr="$(fetch_url https://api.ipify.org || echo "")"
-    ss_addr="$(printf '%s' "$ss_addr" | tr -d ' \r\n')"
+  local socks5_port socks5_user socks5_pass socks5_addr socks5_link
+  socks5_port="$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null || true)"
+  [ -n "$socks5_port" ] || return 0
+  socks5_user="$(jq -r '.inbounds[0].users[0].username // empty' "$config_file" 2>/dev/null || true)"
+  [ -n "$socks5_user" ] || return 0
+  socks5_pass="$(jq -r '.inbounds[0].users[0].password // empty' "$config_file" 2>/dev/null || true)"
+  [ -n "$socks5_pass" ] || return 0
+  socks5_addr="$(grep '^地址：' "$INFO_FILE" 2>/dev/null | awk -F'：' '{print $NF}' | tr -d ' \r\n' || true)"
+  [ -z "$socks5_addr" ] && socks5_addr="${PUBLIC_IP:-}"
+  if [ -z "$socks5_addr" ]; then
+    socks5_addr="$(fetch_url https://api.ipify.org || echo "")"
+    socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
   fi
-  [ -n "$ss_addr" ] || return 0
-  ss_link="$(build_ss_link "$ss_pass" "$ss_addr" "$ss_port")"
-  write_ss_outputs "$ss_addr" "$ss_port" "$ss_pass" "$ss_link"
+  [ -n "$socks5_addr" ] || return 0
+  socks5_link="$(build_socks5_link "$socks5_user" "$socks5_pass" "$socks5_addr" "$socks5_port")"
+  write_socks5_outputs "$socks5_addr" "$socks5_port" "$socks5_user" "$socks5_pass" "$socks5_link"
 }
 
 list_nodes() {
@@ -251,20 +255,20 @@ list_nodes() {
     echo "  节点 1："
     while IFS= read -r line; do
       case "$line" in
-        协议：*|地址：*|端口：*|加密：*|密码：*|谷歌服务：*|限额：*|限制：*|限速：*)
+        协议：*|地址：*|端口：*|用户名：*|谷歌服务：*|限额：*|限制：*|限速：*)
           echo "    $line"; shown=1 ;;
       esac
     done < "$INFO_FILE"
   fi
   if [ "$shown" = "0" ] && [ -f "$config_file" ]; then
-    local proto port method
+    local proto port user
     proto="$(jq -r '.inbounds[0].type // empty' "$config_file" 2>/dev/null || true)"
     port="$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null || true)"
-    method="$(jq -r '.inbounds[0].method // empty' "$config_file" 2>/dev/null || true)"
+    user="$(jq -r '.inbounds[0].users[0].username // empty' "$config_file" 2>/dev/null || true)"
     echo "  节点 1："
-    [ "$proto" = "shadowsocks" ] && echo "    协议：ss"
+    [ "$proto" = "socks" ] && echo "    协议：socks5"
     [ -n "$port" ] && echo "    端口：$port"
-    [ -n "$method" ] && echo "    加密：$method"
+    [ -n "$user" ] && echo "    用户名：$user"
   fi
 }
 
@@ -318,30 +322,36 @@ edit_node() {
   local config_file="/usr/local/etc/sing-box/config.json"
   [ -f "$config_file" ] || die "没有找到配置 $config_file"
   command -v jq >/dev/null 2>&1 || die "需要 jq"
-  local cur_port cur_pass
+  local cur_port cur_user cur_pass
   cur_port="$(jq -r '.inbounds[0].listen_port' "$config_file")"
-  cur_pass="$(jq -r '.inbounds[0].password // empty' "$config_file")"
+  cur_user="$(jq -r '.inbounds[0].users[0].username // empty' "$config_file")"
+  cur_pass="$(jq -r '.inbounds[0].users[0].password // empty' "$config_file")"
   echo ""
   echo "端口：$cur_port"
-  echo "加密：aes-128-gcm"
+  echo "用户名：$cur_user"
   echo "空输入=保持原值"
   echo ""
-  local new_port new_pass
-  new_port="${SS_PORT:-}"
+  local new_port new_user new_pass
+  new_port="${SOCKS5_PORT:-}"
   if [ -z "$new_port" ]; then
     new_port="$(ask "新端口 [$cur_port]: " "$cur_port")"
   fi
   is_port "$new_port" || die "端口无效：$new_port"
   if [ "$new_port" != "$cur_port" ]; then check_port_free "$new_port" "sing-box"; fi
-  new_pass="${SS_PASS:-}"
+  new_user="${SOCKS5_USER:-}"
+  if [ -z "$new_user" ]; then
+    new_user="$(ask "新用户名 [$cur_user]: " "$cur_user")"
+  fi
+  is_socks5_cred "$new_user" || die "SOCKS5 用户名无效"
+  new_pass="${SOCKS5_PASS:-}"
   if [ -z "$new_pass" ]; then
     new_pass="$(ask "新密码 [回车保持原密码]: " "")"
     [ -z "$new_pass" ] && new_pass="$cur_pass"
   fi
-  is_ss_pass "$new_pass" || die "SS 密码无效"
+  is_socks5_cred "$new_pass" || die "SOCKS5 密码无效"
   cp "$config_file" "$config_file.bak.$(date +%Y%m%d%H%M%S)"
-  jq --argjson port "$new_port" --arg pass "$new_pass" \
-    '.inbounds[0].listen_port = $port | .inbounds[0].method = "aes-128-gcm" | .inbounds[0].password = $pass' \
+  jq --argjson port "$new_port" --arg user "$new_user" --arg pass "$new_pass" \
+    '.inbounds[0].listen_port = $port | .inbounds[0].users[0].username = $user | .inbounds[0].users[0].password = $pass' \
     "$config_file" > "$config_file.tmp"
   jq -e . "$config_file.tmp" >/dev/null || die "修改后的配置不是合法 JSON"
   mv "$config_file.tmp" "$config_file"
@@ -364,7 +374,7 @@ edit_node() {
   sing-box check -c "$config_file" || die "配置校验失败"
   systemctl restart sing-box
   sleep 2
-  refresh_ss_info_if_present
+  refresh_socks5_info_if_present
   [ -x "$TQ_WATCH" ] && "$TQ_WATCH" run 2>/dev/null || true
   echo ""
   if [ -f "$INFO_FILE" ]; then cat "$INFO_FILE"; fi
@@ -410,7 +420,7 @@ edit_traffic() {
   new_sig="$new_mode|$new_period|$new_start"
   TQ_MODE="$new_mode"; TQ_PERIOD="$new_period"; TQ_START="$new_start"
   TQ_LIMIT="$new_limit"; TQ_QUOTA="$new_quota"; TQ_RATE="$new_rate"
-  TQ_PORT="$(jq -r '.inbounds[0].listen_port' /usr/local/etc/sing-box/config.json 2>/dev/null || echo 8388)"
+  TQ_PORT="$(jq -r '.inbounds[0].listen_port' /usr/local/etc/sing-box/config.json 2>/dev/null || echo 1080)"
   TQ_IFACE="${TQ_IFACE:-}"
   write_tq_conf
   if [ "$old_sig" != "$new_sig" ]; then
@@ -443,7 +453,7 @@ TQ_START=1
 TQ_LIMIT=block
 TQ_QUOTA=0
 TQ_RATE=128000
-TQ_PORT=8388
+TQ_PORT=1080
 TQ_IFACE="${TQ_IFACE:-}"
 IN=0
 OUT=0
@@ -520,7 +530,7 @@ period_bounds() {
 }
 load_conf() {
   local env_iface="${TQ_IFACE:-}"
-  TQ_MODE=total; TQ_PERIOD=monthly; TQ_START=1; TQ_LIMIT=block; TQ_QUOTA=0; TQ_RATE=128000; TQ_PORT=8388; TQ_IFACE=""
+  TQ_MODE=total; TQ_PERIOD=monthly; TQ_START=1; TQ_LIMIT=block; TQ_QUOTA=0; TQ_RATE=128000; TQ_PORT=1080; TQ_IFACE=""
   if [ -f "$TQ_CONF" ]; then
     . "$TQ_CONF"
   fi
@@ -531,7 +541,7 @@ load_conf() {
   [[ "$TQ_START" =~ ^[0-9]+$ ]] && [ "$TQ_START" -ge 1 ] && [ "$TQ_START" -le 28 ] || TQ_START=1
   [[ "$TQ_QUOTA" =~ ^[0-9]+$ ]] || TQ_QUOTA=0
   [[ "$TQ_RATE" =~ ^[0-9]+$ ]] || TQ_RATE=128000
-  [[ "$TQ_PORT" =~ ^[0-9]+$ ]] || TQ_PORT=8388
+  [[ "$TQ_PORT" =~ ^[0-9]+$ ]] || TQ_PORT=1080
 }
 load_state() {
   IN=0; OUT=0; LAST_IN=0; LAST_OUT=0; P_START=0; P_END=0
@@ -859,7 +869,7 @@ toggle_google() {
     apply_whitelist "$config_file" "$new_state"
     sing-box check -c "$config_file" || die "配置校验失败"
     systemctl restart sing-box
-    refresh_ss_info_if_present
+    refresh_socks5_info_if_present
   fi
   if [ "$new_state" = "1" ]; then
     echo "谷歌服务：已开启（仅放行谷歌服务，其它挡掉）"
@@ -869,10 +879,10 @@ toggle_google() {
 }
 
 do_add() {
-  local ss_port ss_pass ss_addr ss_link config_file
+  local socks5_port socks5_user socks5_pass socks5_addr socks5_link config_file
   local _raw_quota _raw_rate
-  if [ "${NO_SS:-0}" = "1" ]; then
-    die "已指定 --no-ss，不添加 SS 节点"
+  if [ "${NO_SOCKS5:-0}" = "1" ]; then
+    die "已指定 --no-socks5，不添加 SOCKS5 节点"
   fi
   TQ_MODE="$(norm_tq_mode "${TQ_MODE:-total}")" || die "统计模式无效：$TQ_MODE"
   TQ_PERIOD="$(norm_tq_period "${TQ_PERIOD:-monthly}")" || die "统计周期无效：$TQ_PERIOD"
@@ -903,46 +913,52 @@ do_add() {
 
   if [ -f /usr/local/etc/sing-box/config.json ] && [ "$INTERACTIVE" = 1 ]; then
     local _ow
-    _ow="$(ask "已有 SS 节点，添加会覆盖它，继续？[y/N]: " "N")"
+    _ow="$(ask "已有 SOCKS5 节点，添加会覆盖它，继续？[y/N]: " "N")"
     case "$_ow" in
       [Yy]|[Yy][Ee][Ss]) ;;
       *) echo "已取消"; return 0 ;;
     esac
   fi
 
-  ss_port="${SS_PORT:-${PORT:-}}"
-  if [ -n "$ss_port" ]; then
-    is_port "$ss_port" || die "端口无效：$ss_port"
+  socks5_port="${SOCKS5_PORT:-${PORT:-}}"
+  if [ -n "$socks5_port" ]; then
+    is_port "$socks5_port" || die "端口无效：$socks5_port"
   else
-    while [ -z "$ss_port" ] || ! is_port "$ss_port"; do
-      [ -n "$ss_port" ] && warn "端口无效：$ss_port"
-      ss_port="$(ask "端口 [默认 8388]: " "8388")"
+    while [ -z "$socks5_port" ] || ! is_port "$socks5_port"; do
+      [ -n "$socks5_port" ] && warn "端口无效：$socks5_port"
+      socks5_port="$(ask "端口 [默认 1080]: " "1080")"
     done
   fi
-  check_port_free "$ss_port" "sing-box"
+  check_port_free "$socks5_port" "sing-box"
 
-  ss_pass="${SS_PASS:-}"
-  if [ -z "$ss_pass" ]; then
-    ss_pass="$(gen_ss_pass)"
+  socks5_user="${SOCKS5_USER:-}"
+  if [ -z "$socks5_user" ]; then
+    socks5_user="$(gen_socks5_user)"
   fi
-  is_ss_pass "$ss_pass" || die "SS 密码无效"
+  is_socks5_cred "$socks5_user" || die "SOCKS5 用户名无效"
 
-  ss_addr="${PUBLIC_IP:-}"
-  if [ -z "$ss_addr" ]; then
-    ss_addr="$(fetch_url https://api.ipify.org \
+  socks5_pass="${SOCKS5_PASS:-}"
+  if [ -z "$socks5_pass" ]; then
+    socks5_pass="$(gen_socks5_pass)"
+  fi
+  is_socks5_cred "$socks5_pass" || die "SOCKS5 密码无效"
+
+  socks5_addr="${PUBLIC_IP:-}"
+  if [ -z "$socks5_addr" ]; then
+    socks5_addr="$(fetch_url https://api.ipify.org \
       || fetch_url https://ifconfig.me \
       || fetch_url https://icanhazip.com \
       || echo "")"
-    ss_addr="$(printf '%s' "$ss_addr" | tr -d ' \r\n')"
+    socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
   fi
-  if [ -z "$ss_addr" ]; then
+  if [ -z "$socks5_addr" ]; then
     warn "无法自动获取公网 IP（三个查询地址都失败），可手动输入，留空就继续（链接里地址为空，节点本身不受影响）"
     if [ -t 0 ]; then
-      read -rp "公网 IP（回车跳过）: " ss_addr || ss_addr=""
-      ss_addr="$(printf '%s' "$ss_addr" | tr -d ' \r\n')"
+      read -rp "公网 IP（回车跳过）: " socks5_addr || socks5_addr=""
+      socks5_addr="$(printf '%s' "$socks5_addr" | tr -d ' \r\n')"
     fi
   fi
-  if [ -z "$ss_addr" ]; then
+  if [ -z "$socks5_addr" ]; then
     warn "公网 IP 为空：链接里的地址为空，节点已照常安装；想补地址可用 PUBLIC_IP=你的IP 再跑一次添加，或直接改 $INFO_FILE 里的地址"
   fi
 
@@ -953,9 +969,10 @@ do_add() {
   esac
 
   echo ""
-  echo "协议：ss"
-  echo "端口：$ss_port"
-  echo "加密：aes-128-gcm"
+  echo "协议：socks5"
+  echo "端口：$socks5_port"
+  echo "用户名：$socks5_user"
+  echo "认证：用户名+密码"
   if [ "$TQ_QUOTA" = "0" ]; then echo "限额：不限"; else echo "限额：$(fmt_bytes "$TQ_QUOTA") / 限制：$(tq_limit_label "$TQ_LIMIT")"; fi
   echo "BBR：$([ "$ENABLE_BBR" = "1" ] && echo 开启 || echo 不开启)"
   echo ""
@@ -996,15 +1013,14 @@ do_add() {
     cp "$config_file" "$config_file.bak.$(date +%Y%m%d%H%M%S)"
     info "旧配置已备份"
   fi
-  jq -n --argjson port "$ss_port" --arg pass "$ss_pass" \
+  jq -n --argjson port "$socks5_port" --arg user "$socks5_user" --arg pass "$socks5_pass" \
     '{
       log: {level: "warn"},
       inbounds: [{
-        type: "shadowsocks",
+        type: "socks",
         listen: "0.0.0.0",
         listen_port: $port,
-        method: "aes-128-gcm",
-        password: $pass
+        users: [{username: $user, password: $pass}]
       }],
       outbounds: [
         {type: "direct", tag: "direct"},
@@ -1025,8 +1041,8 @@ do_add() {
   sing-box check -c "$config_file"
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "$ss_port/tcp" || warn "放行 $ss_port/tcp 失败"
-    ufw allow "$ss_port/udp" || warn "放行 $ss_port/udp 失败"
+    ufw allow "$socks5_port/tcp" || warn "放行 $socks5_port/tcp 失败"
+    ufw allow "$socks5_port/udp" || warn "放行 $socks5_port/udp 失败"
   fi
 
   install_singbox_service
@@ -1035,12 +1051,12 @@ do_add() {
   sleep 2
   systemctl status sing-box --no-pager -l | head -n 20 || true
 
-  TQ_PORT="$ss_port"
+  TQ_PORT="$socks5_port"
   write_tq_conf
   install_traffic_watch
 
-  ss_link="$(build_ss_link "$ss_pass" "$ss_addr" "$ss_port")"
-  write_ss_outputs "$ss_addr" "$ss_port" "$ss_pass" "$ss_link"
+  socks5_link="$(build_socks5_link "$socks5_user" "$socks5_pass" "$socks5_addr" "$socks5_port")"
+  write_socks5_outputs "$socks5_addr" "$socks5_port" "$socks5_user" "$socks5_pass" "$socks5_link"
   "$TQ_WATCH" run 2>/dev/null || true
 
   echo ""
@@ -1157,24 +1173,26 @@ ensure_deps() {
 if [ "$(id -u)" -ne 0 ]; then
   die "需要 root"
 fi
-NO_SS="${NO_SS:-0}"
+NO_SOCKS5="${NO_SOCKS5:-0}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --ss-port=*) SS_PORT="${1#*=}"; shift ;;
-    --ss-port) [ "$#" -ge 2 ] || die "--ss-port 需要一个值"; SS_PORT="$2"; shift 2 ;;
-    --ss-pass=*) SS_PASS="${1#*=}"; shift ;;
-    --ss-pass) [ "$#" -ge 2 ] || die "--ss-pass 需要一个值"; SS_PASS="$2"; shift 2 ;;
-    --no-ss) NO_SS=1; shift ;;
+    --socks5-port=*) SOCKS5_PORT="${1#*=}"; shift ;;
+    --socks5-port) [ "$#" -ge 2 ] || die "--socks5-port 需要一个值"; SOCKS5_PORT="$2"; shift 2 ;;
+    --socks5-user=*) SOCKS5_USER="${1#*=}"; shift ;;
+    --socks5-user) [ "$#" -ge 2 ] || die "--socks5-user 需要一个值"; SOCKS5_USER="$2"; shift 2 ;;
+    --socks5-pass=*) SOCKS5_PASS="${1#*=}"; shift ;;
+    --socks5-pass) [ "$#" -ge 2 ] || die "--socks5-pass 需要一个值"; SOCKS5_PASS="$2"; shift 2 ;;
+    --no-socks5) NO_SOCKS5=1; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
 done
 if [ "$#" -gt 0 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
   echo "用法：sudo ./install.sh"
-  echo "Shadowsocks 一键安装：SS 代理 + 整机流量统计"
+  echo "Socks5 一键安装：SOCKS5 代理 + 整机流量统计"
   echo "动作：add view edit delete traffic-settings google update"
-  echo "环境变量：PORT ENABLE_BBR ACTION PUBLIC_IP TQ_MODE TQ_PERIOD TQ_START TQ_LIMIT TQ_QUOTA TQ_RATE TQ_IFACE SS_PORT SS_PASS NO_SS"
-  echo "参数：--ss-port 端口（默认 8388） --ss-pass 密码（默认随机） --no-ss 跳过 SS"
+  echo "环境变量：PORT ENABLE_BBR ACTION PUBLIC_IP TQ_MODE TQ_PERIOD TQ_START TQ_LIMIT TQ_QUOTA TQ_RATE TQ_IFACE SOCKS5_PORT SOCKS5_USER SOCKS5_PASS NO_SOCKS5"
+  echo "参数：--socks5-port 端口（默认 1080） --socks5-user 用户名（默认随机） --socks5-pass 密码（默认随机） --no-socks5 跳过 SOCKS5"
   exit 0
 fi
 if [ "$#" -gt 0 ] && [ "$1" = "--show-traffic" ]; then traffic_status; exit 0; fi
@@ -1206,7 +1224,7 @@ INTERACTIVE=0
 while :; do
   if [ "$INTERACTIVE" = 1 ]; then
     echo ""
-    echo "== Shadowsocks 服务端管理（输入 s5 呼出） =="
+    echo "== Socks5 服务端管理（输入 s5 呼出） =="
     echo "  1) 添加节点"
     echo "  2) 查看节点"
     echo "  3) 编辑节点"
