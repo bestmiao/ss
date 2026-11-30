@@ -29,7 +29,7 @@ case "$url" in
     mkdir -p "$(dirname "$out")"
     printf '%s' '{"syncToken":"fake","creationTime":"2026-11-30T00:00:00.000Z","prefixes":[{"ipv4Prefix":"8.8.4.0/24"},{"ipv4Prefix":"8.8.8.0/24"},{"ipv4Prefix":"8.34.208.0/20"},{"ipv4Prefix":"8.35.192.0/20"},{"ipv6Prefix":"2001:4860::/32"}]}' > "$out"
     ;;
-  *bestmiao/s5/main/install.sh*)
+  *bestmiao/ss/main/install.sh*)
     mkdir -p "$(dirname "$out")"
     if [ -f "$TQ_TEST_ROOT/fake-install-fail" ]; then
       exit 1

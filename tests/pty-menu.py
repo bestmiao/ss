@@ -25,15 +25,15 @@ ENV.update({
     "HOME": f"{T}/home",
     "LC_ALL": "C",
     "TZ": "UTC",
-    "S5_BIN": f"{T}/s5bin/s5",
-    "S5_BACKUP": f"{T}/s5bin/s5-install.sh",
+    "SS_BIN": f"{T}/ssbin/ss",
+    "SS_BACKUP": f"{T}/ssbin/ss-install.sh",
 })
 
 # fresh stub run dir (like setup_run, but keep the installed node)
 os.system(f"rm -rf {T}/run {T}/home/.acme.sh")
 os.makedirs(f"{T}/run/sysfs/eth0/statistics", exist_ok=True)
 os.makedirs(f"{T}/home", exist_ok=True)
-os.makedirs(f"{T}/s5bin", exist_ok=True)
+os.makedirs(f"{T}/ssbin", exist_ok=True)
 for name, val in [("sing-box.active", "1"), ("tc.root", "0"), ("tc.ingress", "0")]:
     open(f"{T}/run/{name}", "w").write(val)
 for name in ["log", "ipt.rules", "ipt.counters"]:
@@ -49,7 +49,7 @@ if mode == "edit":
     ENV["ACTION"] = "edit"
 if mode == "update":
     open(f"{T}/run/fake-install.sh", "w").write(
-        "#!/usr/bin/env bash\necho FAKE-NEW-S5-SCRIPT\n"
+        "#!/usr/bin/env bash\necho FAKE-NEW-SS-SCRIPT\n"
     )
 
 FEEDS = {
